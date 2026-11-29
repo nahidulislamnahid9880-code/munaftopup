@@ -490,12 +490,55 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "endpoint", "keys", "active", "createdAt"]
+    },
+    "ActiveNotice": {
+      "title": "ActiveNotice",
+      "description": "Live structured website announcement synced to storefront navbar banner (settings/activeNotice).",
+      "type": "object",
+      "properties": {
+        "broadcastId": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "subHeading": { "type": "string", "maxLength": 300 },
+        "banglaMessage": { "type": "string", "maxLength": 4000 },
+        "englishMessage": { "type": "string", "maxLength": 4000 },
+        "currentStatus": { "type": "string", "maxLength": 300 },
+        "resumeTime": { "type": "string", "maxLength": 200 },
+        "severity": { "type": "string", "enum": ["Informational", "Warning", "Critical"] },
+        "ctaText": { "type": "string", "maxLength": 80 },
+        "websiteUrl": { "type": "string", "maxLength": 300 },
+        "isActive": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["broadcastId", "title", "banglaMessage", "severity", "isActive", "updatedAt"]
+    },
+    "BroadcastHistory": {
+      "title": "BroadcastHistory",
+      "description": "Server-managed log of email and website notice broadcasts.",
+      "type": "object",
+      "properties": {
+        "broadcastId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "subHeading": { "type": "string", "maxLength": 300 },
+        "severity": { "type": "string", "enum": ["Informational", "Warning", "Critical"] },
+        "sendEmail": { "type": "boolean" },
+        "publishToWebsite": { "type": "boolean" },
+        "totalRecipients": { "type": "number" },
+        "submittedCount": { "type": "number" },
+        "failedCount": { "type": "number" },
+        "errorSummary": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["sending", "completed", "partial", "failed", "website_only"] },
+        "actorEmail": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["broadcastId", "subject", "severity", "totalRecipients", "submittedCount", "failedCount", "status", "createdAt"]
     }
   },
   "firestore": {
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/SiteSettings" },
-      "description": "Global storefront customization and dynamic site configuration."
+      "description": "Global storefront customization and dynamic site configuration (settings/site and settings/activeNotice)."
     },
     "/categories/{categoryId}": {
       "schema": { "$ref": "#/entities/Category" },
@@ -588,6 +631,10 @@
     "/pushSubscriptions/{subId}": {
       "schema": { "$ref": "#/entities/PushSubscription" },
       "description": "Server-managed Web Push subscriptions."
+    },
+    "/broadcastHistory/{broadcastId}": {
+      "schema": { "$ref": "#/entities/BroadcastHistory" },
+      "description": "Server-managed broadcast email and live notice audit history."
     }
   }
 }

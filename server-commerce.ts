@@ -227,6 +227,304 @@ async function writeApiLog(
   }
 }
 
+function randomDigits(len: number): string {
+  let out = '';
+  for (let i = 0; i < len; i++) {
+    out += String(crypto.randomInt(0, 10));
+  }
+  return out;
+}
+
+export function generateUniPinRedeemCode(prefix = 'BDMB-Q-S'): string {
+  const cleanPrefix =
+    (prefix || 'BDMB-Q-S')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9-]/g, '')
+      .replace(/-+$/, '') || 'BDMB-Q-S';
+  const serial = cleanPrefix === 'BDMB-Q-S' ? `038${randomDigits(5)}` : randomDigits(8);
+  const pin = `${randomDigits(4)}-${randomDigits(4)}-${randomDigits(4)}-${randomDigits(4)}`;
+  return `${cleanPrefix}-${serial} ${pin}`;
+}
+
+export function isVoucherOrUniPinOrder(
+  productName?: unknown,
+  packageName?: unknown,
+  productDoc?: Record<string, unknown> | null,
+): boolean {
+  if (productDoc?.isVoucherProduct === true) return true;
+  if (productDoc?.requiresUid === false) return true;
+  const text = `${String(productName || '')} ${String(packageName || '')}`;
+  return /unipin|voucher|redeem|\bpin\b|gift\s*card|garena|ইউনিপিন|ভাউচার|রিডিম|পিন|গিফট/i.test(text);
+}
+
+export function isAutoGenerateVoucherEnabled(
+  deps: CommerceDeps,
+  productDoc?: Record<string, unknown> | null,
+): boolean {
+  if (productDoc?.autoGenerateVoucher === false) return false;
+  try {
+    const store = deps.readStore();
+    return store?.systemSettings?.autoGenerateVoucherIfEmpty !== false;
+  } catch {
+    return true;
+  }
+}
+
+export async function findUnusedVoucherPinRef(
+  adminDb: Firestore,
+  productId: string,
+  packageId: string,
+  packageName?: string,
+): Promise<{
+  pinRef: FirebaseFirestore.DocumentReference | null;
+  remainingAfter: number;
+}> {
+  const cleanProd = String(productId || '').trim();
+  const cleanPkg = String(packageId || '').trim();
+  if (!cleanProd) return {pinRef: null, remainingAfter: 0};
+
+  if (cleanPkg) {
+    const exactSnap = await adminDb
+      .collection('voucherStock')
+      .where('productId', '==', cleanProd)
+      .where('packageId', '==', cleanPkg)
+      .where('status', '==', 'unused')
+      .limit(6)
+      .get();
+    if (!exactSnap.empty) {
+      return {
+        pinRef: exactSnap.docs[0].ref,
+        remainingAfter: Math.max(0, exactSnap.size - 1),
+      };
+    }
+  }
+
+  const normalizedTarget = String(packageName || '').trim().toLowerCase();
+  if (normalizedTarget) {
+    const prodSnap = await adminDb
+      .collection('voucherStock')
+      .where('productId', '==', cleanProd)
+      .where('status', '==', 'unused')
+      .limit(100)
+      .get();
+    const matched = prodSnap.docs.filter(
+      (d) => String(d.data()?.packageName || '').trim().toLowerCase() === normalizedTarget,
+    );
+    if (matched.length > 0) {
+      return {
+        pinRef: matched[0].ref,
+        remainingAfter: Math.max(0, matched.length - 1),
+      };
+    }
+  }
+
+  return {pinRef: null, remainingAfter: 0};
+}
+
+export async function ensureVoucherCodeForOrder(
+  deps: CommerceDeps,
+  orderId: string,
+  opts?: {allowAutoGenerate?: boolean; completeIfFulfilled?: boolean; actorLabel?: string},
+): Promise<{
+  ok: boolean;
+  voucherCode: string;
+  source: 'existing' | 'vault' | 'auto_generated' | 'none';
+  completed?: boolean;
+  remainingStock?: number;
+  error?: string;
+}> {
+  if (!deps.adminDb || !orderId) {
+    return {ok: false, voucherCode: '', source: 'none', error: 'Database unavailable'};
+  }
+  const orderRef = deps.adminDb.collection('orders').doc(orderId);
+  const preSnap = await orderRef.get();
+  if (!preSnap.exists) {
+    return {ok: false, voucherCode: '', source: 'none', error: 'Order not found'};
+  }
+  const pre = preSnap.data() as Record<string, unknown>;
+  const existingCode = String(pre.voucherCode || '').trim();
+  const shouldComplete = Boolean(opts?.completeIfFulfilled);
+  if (existingCode && (!shouldComplete || pre.orderStatus === 'completed')) {
+    return {
+      ok: true,
+      voucherCode: existingCode,
+      source: 'existing',
+      completed: pre.orderStatus === 'completed',
+    };
+  }
+
+  const productId = String(pre.productId || '').trim();
+  const packageId = String(pre.packageId || '').trim();
+  const packageName = String(pre.packageName || '').trim();
+  const [prodSnap, pinLookup] = await Promise.all([
+    productId ? deps.adminDb.collection('products').doc(productId).get() : Promise.resolve(null),
+    existingCode
+      ? Promise.resolve({pinRef: null, remainingAfter: 0})
+      : findUnusedVoucherPinRef(deps.adminDb, productId, packageId, packageName),
+  ]);
+
+  const productDoc = prodSnap?.exists ? (prodSnap.data() as Record<string, unknown>) : null;
+  const candidatePinRef = pinLookup.pinRef;
+  const remainingAfter = pinLookup.remainingAfter;
+
+  const canAutoGen =
+    !existingCode &&
+    opts?.allowAutoGenerate !== false &&
+    isVoucherOrUniPinOrder(pre.productName, pre.packageName, productDoc) &&
+    isAutoGenerateVoucherEnabled(deps, productDoc);
+
+  if (!existingCode && !candidatePinRef && !canAutoGen) {
+    return {ok: true, voucherCode: '', source: 'none', completed: false};
+  }
+
+  const fallbackGenerated = canAutoGen ? generateUniPinRedeemCode() : '';
+
+  const outcome = await deps.adminDb.runTransaction(async (tx) => {
+    const [freshOrderSnap, pinSnap] = await Promise.all([
+      tx.get(orderRef),
+      candidatePinRef ? tx.get(candidatePinRef) : Promise.resolve(null),
+    ]);
+    if (!freshOrderSnap.exists) return null;
+    const o = freshOrderSnap.data() as Record<string, unknown>;
+    const curVoucher = String(o.voucherCode || '').trim();
+    const orderNumber = String(o.orderNumber || orderId);
+
+    let finalCode = curVoucher;
+    let source: 'existing' | 'vault' | 'auto_generated' | 'none' = curVoucher ? 'existing' : 'none';
+    if (!finalCode) {
+      if (pinSnap?.exists && pinSnap.data()?.status === 'unused' && pinSnap.data()?.code) {
+        finalCode = String(pinSnap.data()?.code || '').trim();
+        source = 'vault';
+      } else if (fallbackGenerated) {
+        finalCode = fallbackGenerated;
+        source = 'auto_generated';
+      }
+    }
+
+    if (!finalCode) {
+      return {
+        code: '',
+        source: 'none' as const,
+        completedNow: false,
+        completed: o.orderStatus === 'completed',
+        customerUid: String(o.customerUid || ''),
+        orderNumber,
+        productName: String(o.productName || ''),
+        packageName: String(o.packageName || ''),
+      };
+    }
+
+    const now = FieldValue.serverTimestamp();
+    const msg = `Order completed! Redeem/Voucher Code: ${finalCode}`;
+    const markCompletedNow = shouldComplete && o.orderStatus !== 'completed';
+
+    if (source === 'vault' && candidatePinRef) {
+      tx.update(candidatePinRef, {
+        status: 'claimed',
+        claimedOrderId: orderId,
+        claimedOrderNumber: orderNumber,
+        claimedAt: now,
+      });
+    }
+
+    const orderPatch: Record<string, unknown> = {
+      voucherCode: finalCode,
+      notificationMessage: msg.slice(0, 500),
+      adminNote:
+        String(o.adminNote || '').trim() ||
+        (source === 'vault'
+          ? `Delivered Vault PIN (${opts?.actorLabel || 'auto'})`
+          : source === 'auto_generated'
+            ? `Auto-generated UniPin Redeem Code (${opts?.actorLabel || 'auto'})`
+            : ''),
+      updatedAt: now,
+    };
+    if (markCompletedNow) {
+      orderPatch.paymentStatus = 'verified';
+      orderPatch.orderStatus = 'completed';
+      orderPatch.completedAt = now;
+    }
+
+    tx.update(orderRef, orderPatch);
+
+    if (orderNumber) {
+      tx.set(
+        deps.adminDb!.collection('orderTracking').doc(orderNumber),
+        {
+          ...(markCompletedNow ? {paymentStatus: 'verified', orderStatus: 'completed'} : {}),
+          notificationMessage: msg.slice(0, 500),
+          updatedAt: now,
+        },
+        {merge: true},
+      );
+    }
+
+    return {
+      code: finalCode,
+      source,
+      completedNow: markCompletedNow,
+      completed: markCompletedNow || o.orderStatus === 'completed',
+      customerUid: String(o.customerUid || ''),
+      orderNumber,
+      productName: String(o.productName || ''),
+      packageName: String(o.packageName || ''),
+    };
+  });
+
+  if (!outcome) {
+    return {ok: false, voucherCode: '', source: 'none', error: 'Order no longer exists'};
+  }
+
+  if (outcome.source === 'vault') {
+    await writeApiLog(deps.adminDb, {
+      type: 'pin_vault',
+      orderNumber: outcome.orderNumber,
+      endpoint: 'voucherStock',
+      status: 'success',
+      message: `Claimed Vault PIN for ${outcome.packageName}. Remaining unused: ${remainingAfter}.`,
+    });
+    if (remainingAfter < 5 && deps.onLowVoucherStock) {
+      void deps.onLowVoucherStock({
+        productId,
+        productName: outcome.productName,
+        packageId,
+        packageName: outcome.packageName,
+        remaining: remainingAfter,
+      });
+    }
+  } else if (outcome.source === 'auto_generated') {
+    await writeApiLog(deps.adminDb, {
+      type: 'pin_vault',
+      orderNumber: outcome.orderNumber,
+      endpoint: 'generateUniPinRedeemCode',
+      status: 'success',
+      message: `Auto-generated UniPin redeem code for ${outcome.productName} (${outcome.packageName}).`,
+    });
+  }
+
+  if (outcome.completedNow) {
+    await settleOrderCompletionEffects(deps, orderId).catch(() => null);
+    if (deps.onOrderCompletedPush && outcome.customerUid) {
+      void deps.onOrderCompletedPush({
+        customerUid: outcome.customerUid,
+        orderNumber: outcome.orderNumber,
+        productName: outcome.productName,
+        packageName: outcome.packageName,
+        voucherCode: outcome.code || undefined,
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    voucherCode: outcome.code,
+    source: outcome.source,
+    completed: outcome.completed,
+    remainingStock: outcome.source === 'vault' ? remainingAfter : undefined,
+  };
+}
+
 export async function dispatchDistributorWithLog(
   deps: CommerceDeps,
   params: {
@@ -1030,19 +1328,13 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
         return;
       }
 
-      // Check if an unused voucher PIN exists for this (productId, packageId) and resolve SMS payment ref (case-insensitive)
-      const [unusedPinsSnap, candidateSmsRef] = await Promise.all([
-        deps.adminDb
-          .collection('voucherStock')
-          .where('productId', '==', productId)
-          .where('packageId', '==', packageId)
-          .where('status', '==', 'unused')
-          .limit(6)
-          .get(),
+      // Check if an unused voucher PIN exists for this (productId, packageId or packageName) and resolve SMS payment ref (case-insensitive)
+      const [pinLookup, candidateSmsRef] = await Promise.all([
+        findUnusedVoucherPinRef(deps.adminDb, productId, packageId, selectedPkg.name),
         paymentType === 'manual' ? resolveSmsPaymentRef(deps.adminDb, rawTrxId) : Promise.resolve(null),
       ]);
-      const candidatePinRef = !unusedPinsSnap.empty ? unusedPinsSnap.docs[0].ref : null;
-      const remainingStockAfterClaim = Math.max(0, unusedPinsSnap.size - 1);
+      const candidatePinRef = pinLookup.pinRef;
+      const remainingStockAfterClaim = pinLookup.remainingAfter;
 
       const txResult = await deps.adminDb.runTransaction(async (tx) => {
         const custRef = deps.adminDb!.collection('customers').doc(uid);
@@ -1146,13 +1438,23 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
           }
         }
 
-        // Claim Vault PIN automatically ONLY if payment is already verified!
+        // Claim Vault PIN automatically OR auto-generate UniPin redeem code ONLY if payment is already verified!
         let claimedVoucherCode = '';
+        let voucherSource: 'vault' | 'auto_generated' | '' = '';
         if (paymentStatus === 'verified' && pinSnap?.exists && pinSnap.data()?.status === 'unused') {
           claimedVoucherCode = String(pinSnap.data()?.code || '').trim();
           if (claimedVoucherCode) {
+            voucherSource = 'vault';
             orderStatus = 'completed';
           }
+        } else if (
+          paymentStatus === 'verified' &&
+          isVoucherOrUniPinOrder(product.name, selectedPkg.name, product as unknown as Record<string, unknown>) &&
+          isAutoGenerateVoucherEnabled(deps, product as unknown as Record<string, unknown>)
+        ) {
+          claimedVoucherCode = generateUniPinRedeemCode();
+          voucherSource = 'auto_generated';
+          orderStatus = 'completed';
         }
 
         const resolvedCustomerName = (
@@ -1221,7 +1523,7 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
           });
         }
 
-        if (claimedVoucherCode && candidatePinRef) {
+        if (voucherSource === 'vault' && claimedVoucherCode && candidatePinRef) {
           tx.update(candidatePinRef, {
             status: 'claimed',
             claimedOrderId: orderId,
@@ -1271,11 +1573,14 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
           walletRefunded: false,
           paymentStatus,
           orderStatus,
-          adminNote: claimedVoucherCode
-            ? 'Auto-delivered from Voucher PIN Vault.'
-            : matchedSmsPayment
-              ? 'Auto-verified via incoming payment SMS.'
-              : '',
+          adminNote:
+            voucherSource === 'vault'
+              ? 'Auto-delivered from Voucher PIN Vault.'
+              : voucherSource === 'auto_generated'
+                ? 'Auto-generated & delivered UniPin Redeem Code.'
+                : matchedSmsPayment
+                  ? 'Auto-verified via incoming payment SMS.'
+                  : '',
           notificationMessage,
           createdAt: now,
           updatedAt: now,
@@ -1334,6 +1639,7 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
           paymentStatus,
           orderStatus,
           claimedVoucherCode,
+          voucherSource,
           matchedSmsPayment,
           fraudFlag,
           fraudReasons,
@@ -1345,7 +1651,7 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
       deps.markNotificationEventSent(`cust_order:${txResult.orderNumber}:pending`);
       deps.markNotificationEventSent(`cust_order:${txResult.orderNumber}:${txResult.orderStatus}`);
 
-      if (txResult.claimedVoucherCode) {
+      if (txResult.voucherSource === 'vault' && txResult.claimedVoucherCode) {
         await writeApiLog(deps.adminDb, {
           type: 'pin_vault',
           orderNumber: txResult.orderNumber,
@@ -1368,6 +1674,14 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
             );
           }
         }
+      } else if (txResult.voucherSource === 'auto_generated' && txResult.claimedVoucherCode) {
+        await writeApiLog(deps.adminDb, {
+          type: 'pin_vault',
+          orderNumber: txResult.orderNumber,
+          endpoint: 'generateUniPinRedeemCode',
+          status: 'success',
+          message: `Auto-generated UniPin redeem code for ${txResult.productName} (${txResult.packageName}).`,
+        });
       }
 
       if (txResult.fraudFlag) {
@@ -1785,21 +2099,20 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
         return;
       }
 
-      const pinsSnap = await deps.adminDb
-        .collection('voucherStock')
-        .where('productId', '==', String(orderData.productId || ''))
-        .where('packageId', '==', String(orderData.packageId || ''))
-        .where('status', '==', 'unused')
-        .limit(6)
-        .get();
+      const pinLookup = await findUnusedVoucherPinRef(
+        deps.adminDb,
+        String(orderData.productId || ''),
+        String(orderData.packageId || ''),
+        String(orderData.packageName || ''),
+      );
 
-      if (pinsSnap.empty) {
+      if (!pinLookup.pinRef) {
         res.status(404).json({error: 'No unused PINs available in Vault for this package'});
         return;
       }
 
-      const pinRef = pinsSnap.docs[0].ref;
-      const remaining = Math.max(0, pinsSnap.size - 1);
+      const pinRef = pinLookup.pinRef;
+      const remaining = pinLookup.remainingAfter;
 
       const claimed = await deps.adminDb.runTransaction(async (tx) => {
         const oRef = deps.adminDb!.collection('orders').doc(orderId);
@@ -1938,15 +2251,79 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
     }
   });
 
-  // Admin: Trigger Completion Effects (Loyalty, Tier, 1st-order Referral Bonus)
+  // Admin: Auto-Generate or Claim Voucher PIN for an order
+  app.post('/api/admin/orders/:orderId/generate-pin', deps.requireAdmin('orders'), async (req: any, res: Response) => {
+    const orderId = String(req.params.orderId || '').trim();
+    const prefix = String(req.body?.prefix || 'BDMB-Q-S').trim();
+    const saveToOrder = Boolean(req.body?.saveToOrder);
+    const code = generateUniPinRedeemCode(prefix);
+
+    if (saveToOrder && orderId && deps.adminDb) {
+      try {
+        const orderRef = deps.adminDb.collection('orders').doc(orderId);
+        const snap = await orderRef.get();
+        if (!snap.exists) {
+          res.status(404).json({error: 'Order not found'});
+          return;
+        }
+        const o = snap.data() as Record<string, unknown>;
+        const orderNumber = String(o.orderNumber || orderId);
+        const now = FieldValue.serverTimestamp();
+        await orderRef.update({
+          voucherCode: code,
+          updatedAt: now,
+        });
+        if (orderNumber) {
+          await deps.adminDb.collection('orderTracking').doc(orderNumber).set(
+            {updatedAt: now},
+            {merge: true},
+          );
+        }
+      } catch (err) {
+        res.status(500).json({error: err instanceof Error ? err.message : 'Failed to save generated code'});
+        return;
+      }
+    }
+
+    res.json({ok: true, voucherCode: code});
+  });
+
+  // Admin: Ensure an order has a voucher code (Vault first, else auto-generate for UniPin/Voucher products)
+  app.post('/api/admin/orders/:orderId/ensure-voucher', deps.requireAdmin('orders'), async (req: any, res: Response) => {
+    const orderId = String(req.params.orderId || '').trim();
+    const allowAutoGenerate = req.body?.allowAutoGenerate !== false;
+    const completeIfFulfilled = Boolean(req.body?.completeIfFulfilled);
+    const outcome = await ensureVoucherCodeForOrder(deps, orderId, {
+      allowAutoGenerate,
+      completeIfFulfilled,
+      actorLabel: req.adminSession?.email || 'admin',
+    });
+    if (!outcome.ok) {
+      res.status(404).json({ok: false, error: outcome.error || 'Failed to resolve voucher code'});
+      return;
+    }
+    res.json(outcome);
+  });
+
+  // Admin: Trigger Completion Effects (Loyalty, Tier, 1st-order Referral Bonus, + auto-voucher check)
   app.post('/api/admin/orders/:orderId/complete-effects', deps.requireAdmin(), async (req: any, res: Response) => {
     const orderId = String(req.params.orderId || '').trim();
     if (!orderId) {
       res.status(400).json({error: 'Missing orderId'});
       return;
     }
-    const result = await settleOrderCompletionEffects(deps, orderId);
-    res.json({ok: true, ...result});
+    const [result, voucherRes] = await Promise.all([
+      settleOrderCompletionEffects(deps, orderId),
+      ensureVoucherCodeForOrder(deps, orderId, {
+        allowAutoGenerate: true,
+        actorLabel: req.adminSession?.email || 'admin',
+      }).catch(() => null),
+    ]);
+    res.json({
+      ok: true,
+      ...result,
+      ...(voucherRes?.voucherCode ? {voucherCode: voucherRes.voucherCode, voucherSource: voucherRes.source} : {}),
+    });
   });
 
   // Admin: Dispatch / Retry Distributor API
@@ -2143,6 +2520,84 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
     }
   });
 
+  app.post('/api/admin/voucher-stock/generate', deps.requireAdmin('products'), async (req: any, res: Response) => {
+    const {
+      productId,
+      productName,
+      packageId,
+      packageName,
+      count = 10,
+      prefix = 'BDMB-Q-S',
+      saveToVault = true,
+    } = (req.body || {}) as {
+      productId?: string;
+      productName?: string;
+      packageId?: string;
+      packageName?: string;
+      count?: number;
+      prefix?: string;
+      saveToVault?: boolean;
+    };
+
+    const qty = Math.min(200, Math.max(1, Math.round(Number(count) || 10)));
+    const codeSet = new Set<string>();
+    let attempts = 0;
+    while (codeSet.size < qty && attempts < qty * 5) {
+      attempts++;
+      codeSet.add(generateUniPinRedeemCode(prefix));
+    }
+    const codes = Array.from(codeSet);
+
+    if (saveToVault === false) {
+      res.json({ok: true, addedCount: 0, codes});
+      return;
+    }
+
+    if (!deps.adminDb) {
+      res.status(503).json({error: 'Database unavailable'});
+      return;
+    }
+    if (!productId || !packageId) {
+      res.status(400).json({error: 'Product and package are required to save codes into Vault'});
+      return;
+    }
+
+    try {
+      let resolvedProdName = String(productName || '').trim();
+      let resolvedPkgName = String(packageName || '').trim();
+      if (!resolvedProdName || !resolvedPkgName) {
+        const prodSnap = await deps.adminDb.collection('products').doc(String(productId)).get();
+        if (prodSnap.exists) {
+          const pData = prodSnap.data() as {name?: string; packages?: Array<{id: string; name: string}>};
+          if (!resolvedProdName) resolvedProdName = String(pData.name || '').trim();
+          const pkg = (pData.packages || []).find((k) => k.id === packageId);
+          if (!resolvedPkgName && pkg) resolvedPkgName = String(pkg.name || '').trim();
+        }
+      }
+
+      const batch = deps.adminDb.batch();
+      const now = FieldValue.serverTimestamp();
+      for (const code of codes) {
+        const id = `pin_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+        batch.set(deps.adminDb.collection('voucherStock').doc(id), {
+          id,
+          productId: String(productId).slice(0, 128),
+          productName: resolvedProdName.slice(0, 120),
+          packageId: String(packageId).slice(0, 128),
+          packageName: resolvedPkgName.slice(0, 120),
+          code,
+          source: 'auto_generated',
+          status: 'unused',
+          createdAt: now,
+        });
+      }
+      await batch.commit();
+      res.status(201).json({ok: true, addedCount: codes.length, codes});
+    } catch (err) {
+      res.status(500).json({error: err instanceof Error ? err.message : 'Failed to generate PIN codes'});
+    }
+  });
+
   app.delete('/api/admin/voucher-stock/:stockId', deps.requireAdmin('products'), async (req: any, res: Response) => {
     const stockId = String(req.params.stockId || '').trim();
     if (!stockId || !deps.adminDb) {
@@ -2177,18 +2632,20 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
 
     const productId = String(preData.productId || '');
     const packageId = String(preData.packageId || '');
-    const unusedPinsSnap =
-      productId && packageId
-        ? await deps.adminDb
-            .collection('voucherStock')
-            .where('productId', '==', productId)
-            .where('packageId', '==', packageId)
-            .where('status', '==', 'unused')
-            .limit(6)
-            .get()
-        : null;
-    const candidatePinRef = unusedPinsSnap && !unusedPinsSnap.empty ? unusedPinsSnap.docs[0].ref : null;
-    const remainingAfterClaim = unusedPinsSnap ? Math.max(0, unusedPinsSnap.size - 1) : 0;
+    const packageName = String(preData.packageName || '');
+    const [pinLookup, prodSnap] = await Promise.all([
+      findUnusedVoucherPinRef(deps.adminDb, productId, packageId, packageName),
+      productId ? deps.adminDb.collection('products').doc(productId).get() : Promise.resolve(null),
+    ]);
+    const candidatePinRef = pinLookup.pinRef;
+    const remainingAfterClaim = pinLookup.remainingAfter;
+    const productDoc = prodSnap?.exists ? (prodSnap.data() as Record<string, unknown>) : null;
+    const autoGenFallback =
+      !candidatePinRef &&
+      isVoucherOrUniPinOrder(preData.productName, preData.packageName, productDoc) &&
+      isAutoGenerateVoucherEnabled(deps, productDoc)
+        ? generateUniPinRedeemCode()
+        : '';
 
     const outcome = await deps.adminDb.runTransaction(async (tx) => {
       const freshSnap = await tx.get(orderDoc.ref);
@@ -2198,8 +2655,13 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
 
       const pinSnap = candidatePinRef ? await tx.get(candidatePinRef) : null;
       let claimedVoucherCode = '';
+      let voucherSource: 'vault' | 'auto_generated' | '' = '';
       if (pinSnap?.exists && pinSnap.data()?.status === 'unused') {
         claimedVoucherCode = String(pinSnap.data()?.code || '').trim();
+        if (claimedVoucherCode) voucherSource = 'vault';
+      } else if (autoGenFallback) {
+        claimedVoucherCode = autoGenFallback;
+        voucherSource = 'auto_generated';
       }
       const nextStatus: 'processing' | 'completed' = claimedVoucherCode ? 'completed' : 'processing';
       const now = FieldValue.serverTimestamp();
@@ -2212,13 +2674,16 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
         orderStatus: nextStatus,
         ...(claimedVoucherCode ? {voucherCode: claimedVoucherCode} : {}),
         ...(params.gatewayTrxId ? {trxId: params.gatewayTrxId} : {}),
-        adminNote: `Verified by ${params.provider} gateway webhook (${params.gatewayTrxId || 'PGW'})`,
+        adminNote:
+          voucherSource === 'auto_generated'
+            ? `Verified by ${params.provider} gateway webhook (${params.gatewayTrxId || 'PGW'}) & auto-generated UniPin code.`
+            : `Verified by ${params.provider} gateway webhook (${params.gatewayTrxId || 'PGW'})`,
         notificationMessage: msg,
         updatedAt: now,
         ...(nextStatus === 'completed' ? {completedAt: now} : {}),
       });
 
-      if (claimedVoucherCode && candidatePinRef) {
+      if (voucherSource === 'vault' && claimedVoucherCode && candidatePinRef) {
         tx.update(candidatePinRef, {
           status: 'claimed',
           claimedOrderId: freshSnap.id,
@@ -2271,13 +2736,14 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
         totalAmount: Number(o.totalAmount || params.paidAmount || 0),
         nextStatus,
         claimedVoucherCode,
+        voucherSource,
         msg,
       };
     });
 
     if (!outcome) return false;
 
-    if (outcome.claimedVoucherCode && remainingAfterClaim < 5 && deps.onLowVoucherStock) {
+    if (outcome.voucherSource === 'vault' && outcome.claimedVoucherCode && remainingAfterClaim < 5 && deps.onLowVoucherStock) {
       void deps.onLowVoucherStock({
         productId: outcome.productId,
         productName: outcome.productName,
@@ -2855,18 +3321,20 @@ export async function reconcilePendingTransactionsForSms(
       const o = matchedOrderDoc.data() as Record<string, unknown>;
       const productId = String(o.productId || '').trim();
       const packageId = String(o.packageId || '').trim();
-      const unusedPinsSnap =
-        productId && packageId
-          ? await deps.adminDb
-              .collection('voucherStock')
-              .where('productId', '==', productId)
-              .where('packageId', '==', packageId)
-              .where('status', '==', 'unused')
-              .limit(6)
-              .get()
-          : null;
-      const candidatePinRef = unusedPinsSnap && !unusedPinsSnap.empty ? unusedPinsSnap.docs[0].ref : null;
-      const remainingStockAfterClaim = unusedPinsSnap ? Math.max(0, unusedPinsSnap.size - 1) : 0;
+      const packageName = String(o.packageName || '').trim();
+      const [pinLookup, prodSnap] = await Promise.all([
+        findUnusedVoucherPinRef(deps.adminDb, productId, packageId, packageName),
+        productId ? deps.adminDb.collection('products').doc(productId).get() : Promise.resolve(null),
+      ]);
+      const candidatePinRef = pinLookup.pinRef;
+      const remainingStockAfterClaim = pinLookup.remainingAfter;
+      const productDoc = prodSnap?.exists ? (prodSnap.data() as Record<string, unknown>) : null;
+      const autoGenSmsFallback =
+        !candidatePinRef &&
+        isVoucherOrUniPinOrder(o.productName, o.packageName, productDoc) &&
+        isAutoGenerateVoucherEnabled(deps, productDoc)
+          ? generateUniPinRedeemCode()
+          : '';
 
       const orderTxOutcome = await deps.adminDb.runTransaction(async (tx) => {
         const orderRef = matchedOrderDoc.ref;
@@ -2893,8 +3361,13 @@ export async function reconcilePendingTransactionsForSms(
         }
 
         let claimedVoucherCode = '';
+        let voucherSource: 'vault' | 'auto_generated' | '' = '';
         if (pinSnap?.exists && pinSnap.data()?.status === 'unused') {
           claimedVoucherCode = String(pinSnap.data()?.code || '').trim();
+          if (claimedVoucherCode) voucherSource = 'vault';
+        } else if (autoGenSmsFallback) {
+          claimedVoucherCode = autoGenSmsFallback;
+          voucherSource = 'auto_generated';
         }
 
         const nextOrderStatus: 'processing' | 'completed' = claimedVoucherCode ? 'completed' : 'processing';
@@ -2915,9 +3388,12 @@ export async function reconcilePendingTransactionsForSms(
           paymentStatus: 'verified',
           orderStatus: nextOrderStatus,
           ...(claimedVoucherCode ? {voucherCode: claimedVoucherCode} : {}),
-          adminNote: claimedVoucherCode
-            ? `Auto-verified via incoming ${sms.method} SMS (৳${smsAmt}) & delivered PIN from Vault.`
-            : `Auto-verified via incoming ${sms.method} SMS (৳${smsAmt}).`,
+          adminNote:
+            voucherSource === 'vault'
+              ? `Auto-verified via incoming ${sms.method} SMS (৳${smsAmt}) & delivered PIN from Vault.`
+              : voucherSource === 'auto_generated'
+                ? `Auto-verified via incoming ${sms.method} SMS (৳${smsAmt}) & auto-generated UniPin code.`
+                : `Auto-verified via incoming ${sms.method} SMS (৳${smsAmt}).`,
           notificationMessage,
           updatedAt: now,
           ...(nextOrderStatus === 'completed' ? {completedAt: now} : {}),
@@ -2948,7 +3424,7 @@ export async function reconcilePendingTransactionsForSms(
           tx.update(trxRef, {status: 'verified'});
         }
 
-        if (claimedVoucherCode && candidatePinRef) {
+        if (voucherSource === 'vault' && claimedVoucherCode && candidatePinRef) {
           tx.update(candidatePinRef, {
             status: 'claimed',
             claimedOrderId: orderId,
@@ -3006,6 +3482,7 @@ export async function reconcilePendingTransactionsForSms(
           paymentMethodName: String(freshOrder.paymentMethodName || sms.method),
           orderStatus: nextOrderStatus,
           claimedVoucherCode,
+          voucherSource,
           notificationMessage,
         };
       });
@@ -3014,7 +3491,7 @@ export async function reconcilePendingTransactionsForSms(
         deps.markNotificationEventSent(`cust_order:${orderTxOutcome.orderNumber}:verified`);
         deps.markNotificationEventSent(`cust_order:${orderTxOutcome.orderNumber}:${orderTxOutcome.orderStatus}`);
 
-        if (orderTxOutcome.claimedVoucherCode) {
+        if (orderTxOutcome.voucherSource === 'vault' && orderTxOutcome.claimedVoucherCode) {
           await writeApiLog(deps.adminDb, {
             type: 'pin_vault',
             orderNumber: orderTxOutcome.orderNumber,
@@ -3037,6 +3514,14 @@ export async function reconcilePendingTransactionsForSms(
               );
             }
           }
+        } else if (orderTxOutcome.voucherSource === 'auto_generated' && orderTxOutcome.claimedVoucherCode) {
+          await writeApiLog(deps.adminDb, {
+            type: 'pin_vault',
+            orderNumber: orderTxOutcome.orderNumber,
+            endpoint: 'generateUniPinRedeemCode',
+            status: 'success',
+            message: `Auto-generated UniPin redeem code after incoming SMS verification.`,
+          });
         }
 
         if (orderTxOutcome.orderStatus !== 'completed') {

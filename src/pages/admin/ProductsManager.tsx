@@ -1,9 +1,11 @@
 import React, {useState} from 'react';
+import {Link} from 'react-router-dom';
 import {
   ArrowDown,
   ArrowUp,
   Edit3,
   FolderPlus,
+  KeyRound,
   Plus,
   RefreshCw,
   Save,
@@ -451,6 +453,12 @@ export function ProductsManager() {
                         </button>
                       </td>
                       <td className="px-4 py-3 text-right space-x-2 whitespace-nowrap">
+                        <Link
+                          to={`/admin/promotions?tab=vault&productId=${encodeURIComponent(p.id)}`}
+                          title="Add or Auto-Generate Redeem Codes in Vault"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-xs font-medium">
+                          <KeyRound className="w-3.5 h-3.5" /> Codes
+                        </Link>
                         <button
                           type="button"
                           onClick={() => {
@@ -623,6 +631,72 @@ export function ProductsManager() {
                   placeholder="Comma-separated server options (optional)"
                   className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                 />
+              </div>
+            </div>
+
+            {/* UniPin / Voucher Redeem Code Delivery Settings */}
+            <div className="pt-4 border-t border-slate-200 dark:border-slate-800 rounded-xl bg-slate-50/70 dark:bg-slate-950/60 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold flex items-center gap-1.5 text-slate-900 dark:text-white">
+                    <KeyRound className="w-4 h-4 text-emerald-600" />
+                    UniPin / Voucher Redeem Code Settings
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    When enabled, completed orders automatically receive a Redeem Code (from PIN Vault or auto-generated BDMB-Q-S code) in customer My Codes &amp; Email.
+                  </p>
+                </div>
+                {!isNewProduct && (
+                  <Link
+                    to={`/admin/promotions?tab=vault&productId=${encodeURIComponent(editingProduct.id)}`}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold">
+                    <KeyRound className="w-3.5 h-3.5" /> Add / Auto-Generate Codes
+                  </Link>
+                )}
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={
+                        editingProduct.isVoucherProduct ??
+                        /unipin|voucher|redeem|garena|ইউনিপিন|ভাউচার|রিডিম/i.test(editingProduct.name || '')
+                      }
+                      onChange={(e) =>
+                        setEditingProduct({...editingProduct, isVoucherProduct: e.target.checked})
+                      }
+                    />
+                    UniPin / Voucher Product (Deliver Redeem Code on completion)
+                  </label>
+                  <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editingProduct.autoGenerateVoucher !== false}
+                      onChange={(e) =>
+                        setEditingProduct({
+                          ...editingProduct,
+                          autoGenerateVoucher: e.target.checked,
+                        })
+                      }
+                    />
+                    Auto-generate Redeem Code if Vault PIN stock is empty
+                  </label>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium mb-1">
+                    Redeem URL (for &quot;Redeem&quot; button in customer My Codes)
+                  </label>
+                  <input
+                    type="url"
+                    value={editingProduct.redeemUrl || ''}
+                    onChange={(e) =>
+                      setEditingProduct({...editingProduct, redeemUrl: e.target.value})
+                    }
+                    placeholder="https://shop.garena.my/"
+                    className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
               </div>
             </div>
 

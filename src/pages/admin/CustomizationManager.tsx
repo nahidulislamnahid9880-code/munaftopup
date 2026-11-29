@@ -7,6 +7,7 @@ import {OperationType, db, handleFirestoreError} from '../../lib/firebase';
 import type {SiteSettings} from '../../types';
 import {ImageUploadField} from '../../components/ImageUploadField';
 import {AdminLayout} from '../../components/admin/AdminLayout';
+import {BroadcastNoticePanel} from '../../components/admin/BroadcastNoticePanel';
 
 export function CustomizationManager() {
   const {adminUser} = useAuth();
@@ -20,6 +21,13 @@ export function CustomizationManager() {
   useEffect(() => {
     setForm(siteSettings);
   }, [siteSettings]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && window.location.hash === '#broadcast-notice') {
+      const el = document.getElementById('broadcast-notice');
+      el?.scrollIntoView({behavior: 'smooth', block: 'start'});
+    }
+  }, []);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -66,10 +74,13 @@ export function CustomizationManager() {
 
   return (
     <AdminLayout title="Website Customization">
+      <div id="broadcast-notice" className="mb-6">
+        <BroadcastNoticePanel />
+      </div>
       <form onSubmit={handleSave} className="space-y-6">
-        {/* Branding & Notice */}
+        {/* Branding & Scrolling Ticker */}
         <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-5">
-          <h2 className="text-base font-bold font-display">Branding, Logo, Favicon &amp; Notice</h2>
+          <h2 className="text-base font-bold font-display">Branding, Logo, Favicon &amp; Top Scrolling Ticker</h2>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-medium mb-1">Website Brand Name *</label>
@@ -109,13 +120,13 @@ export function CustomizationManager() {
                 checked={form.noticeActive}
                 onChange={(e) => setForm({...form, noticeActive: e.target.checked})}
               />
-              Show Top Notice &amp; Announcement Bar
+              Show Optional Top Scrolling Ticker Bar (Telegram Bot Synced)
             </label>
             <input
               type="text"
               value={form.noticeText}
               onChange={(e) => setForm({...form, noticeText: e.target.value})}
-              placeholder="Announcement text shown across storefront..."
+              placeholder="Optional short marquee line shown at the very top of storefront..."
               className="w-full px-3 py-2 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
             />
           </div>

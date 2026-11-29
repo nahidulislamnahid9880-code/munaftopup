@@ -119,6 +119,9 @@ export interface Product {
   serverLabel: string;
   serverOptions: string[];
   packages: DiamondPackage[];
+  isVoucherProduct?: boolean;
+  autoGenerateVoucher?: boolean;
+  redeemUrl?: string;
   active: boolean;
   featured: boolean;
   displayOrder: number;
@@ -454,3 +457,54 @@ export interface ResellerApiKey {
   lastUsedAtMs?: number;
 }
 
+export type BroadcastSeverity = 'Informational' | 'Warning' | 'Critical';
+
+export interface BroadcastNoticePayload {
+  broadcastId: string;
+  subject: string;
+  severity: BroadcastSeverity;
+  subHeading: string;
+  banglaMessage: string;
+  englishMessage: string;
+  currentStatus: string;
+  resumeTime: string;
+  ctaText: string;
+  websiteUrl: string;
+  sendEmail: boolean;
+  publishToWebsite: boolean;
+}
+
+export interface ActiveWebsiteNotice {
+  broadcastId: string;
+  title: string;
+  subHeading: string;
+  banglaMessage: string;
+  englishMessage: string;
+  currentStatus: string;
+  resumeTime: string;
+  severity: BroadcastSeverity;
+  ctaText: string;
+  websiteUrl: string;
+  isActive: boolean;
+  updatedAt?: unknown;
+  updatedBy?: string;
+}
+
+export interface BroadcastHistoryEntry {
+  broadcastId: string;
+  subject: string;
+  subHeading: string;
+  severity: BroadcastSeverity;
+  sendEmail: boolean;
+  publishToWebsite: boolean;
+  totalRecipients: number;
+  submittedCount: number;
+  failedCount: number;
+  errorSummary: string;
+  status: 'sending' | 'completed' | 'partial' | 'failed' | 'website_only';
+  actorEmail: string;
+  createdAt?: unknown;
+  completedAt?: unknown;
+  createdAtMs?: number;
+  completedAtMs?: number;
+}

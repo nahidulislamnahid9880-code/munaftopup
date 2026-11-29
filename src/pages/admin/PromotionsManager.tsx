@@ -110,10 +110,13 @@ export function PromotionsManager() {
   // Voucher Vault state
   const [vaultItems, setVaultItems] = useState<VoucherVaultItem[]>([]);
   const [vaultLoading, setVaultLoading] = useState(false);
-  const [vaultProductId, setVaultProductId] = useState('');
+  const [vaultProductId, setVaultProductId] = useState(() => searchParams.get('productId') || '');
   const [vaultPackageId, setVaultPackageId] = useState('');
   const [vaultCodesText, setVaultCodesText] = useState('');
   const [vaultUploading, setVaultUploading] = useState(false);
+  const [autoGenCount, setAutoGenCount] = useState('10');
+  const [autoGenPrefix, setAutoGenPrefix] = useState('BDMB-Q-S');
+  const [autoGenerating, setAutoGenerating] = useState(false);
 
   // Reviews Moderation state
   const [reviews, setReviews] = useState<AdminReviewItem[]>([]);
@@ -123,9 +126,15 @@ export function PromotionsManager() {
 
   useEffect(() => {
     if (!products.length) return;
+    const queryPid = searchParams.get('productId');
     setFlashProductId((prev) => prev || products[0].id);
-    setVaultProductId((prev) => prev || products[0].id);
-  }, [products]);
+    setVaultProductId((prev) => {
+      if (queryPid && products.some((p) => p.id === queryPid)) return queryPid;
+      if (prev && products.some((p) => p.id === prev)) return prev;
+      const voucherFirst = products.find((p) => /unipin|voucher|redeem|ইউনিপিন|ভাউচার|রিডিম/i.test(p.name));
+      return (voucherFirst || products[0]).id;
+    });
+  }, [products, searchParams]);
 
   const selectedVaultProduct = useMemo(
     () => products.find((p) => p.id === vaultProductId) || products[0],
@@ -386,6 +395,58 @@ export function PromotionsManager() {
       showToast('Network error uploading PINs.', 'error');
     } finally {
       setVaultUploading(false);
+    }
+  };
+
+  const handleAutoGenerateVaultCodes = async (saveDirectly: boolean) => {
+    if (!canVault || !selectedVaultProduct) return;
+    const pkg = selectedVaultProduct.packages.find((k) => k.id === vaultPackageId);
+    if (!pkg) {
+      showToast('Please select a package first.', 'error');
+      return;
+    }
+    const qty = Math.min(200, Math.max(1, Number(autoGenCount) || 10));
+    setAutoGenerating(true);
+    try {
+      const res = await adminFetch('/api/admin/voucher-stock/generate', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          productId: selectedVaultProduct.id,
+          productName: selectedVaultProduct.name,
+          packageId: pkg.id,
+          packageName: pkg.name,
+          count: qty,
+          prefix: autoGenPrefix.trim() || 'BDMB-Q-S',
+          saveToVault: saveDirectly,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        addedCount?: number;
+        codes?: string[];
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        showToast(data.error || 'Failed to generate UniPin redeem codes.', 'error');
+        return;
+      }
+      if (saveDirectly) {
+        showToast(
+          `Auto-generated & saved ${data.addedCount || qty} UniPin redeem code(s) to Vault!`,
+          'success',
+        );
+        void loadVault();
+      } else if (Array.isArray(data.codes) && data.codes.length > 0) {
+        setVaultCodesText((prev) =>
+          [prev.trim(), ...data.codes!].filter(Boolean).join('\n'),
+        );
+        showToast(`Generated ${data.codes.length} preview code(s) into the box below.`, 'info');
+      }
+    } catch {
+      showToast('Network error generating redeem codes.', 'error');
+    } finally {
+      setAutoGenerating(false);
     }
   };
 
@@ -962,15 +1023,74 @@ export function PromotionsManager() {
                 </div>
               </div>
 
+              {/* Auto-Generate UniPin / Voucher Redeem Codes */}
+              <div className="rounded-xl border border-cyan-200 dark:border-cyan-900/60 bg-cyan-50/60 dark:bg-cyan-950/20 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                      Auto-Generate UniPin / Voucher Redeem Codes
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Automatically creates unique codes (e.g. BDMB-Q-S-03861208 5495-1729-9179-6463). Orders for UniPin/Voucher products also auto-generate a code upon completion if the Vault is empty.
+                    </p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                      Code Prefix
+                    </label>
+                    <input
+                      type="text"
+                      value={autoGenPrefix}
+                      onChange={(e) => setAutoGenPrefix(e.target.value)}
+                      placeholder="BDMB-Q-S"
+                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                      Quantity
+                    </label>
+                    <select
+                      value={autoGenCount}
+                      onChange={(e) => setAutoGenCount(e.target.value)}
+                      className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950">
+                      {[5, 10, 25, 50, 100].map((n) => (
+                        <option key={n} value={String(n)}>
+                          {n} Redeem Codes
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={autoGenerating}
+                    onClick={() => void handleAutoGenerateVaultCodes(false)}
+                    className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-semibold cursor-pointer disabled:opacity-50">
+                    {autoGenerating ? 'Generating...' : 'Generate into Box'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={autoGenerating}
+                    onClick={() => void handleAutoGenerateVaultCodes(true)}
+                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    {autoGenerating ? 'Generating...' : 'Auto-Generate & Save'}
+                  </button>
+                </div>
+              </div>
+
               <div>
                 <label className="block text-[11px] font-semibold text-slate-500 mb-1">
-                  Voucher Codes / PINs (one per line)
+                  Voucher Codes / PINs (one per line — paste manually or generate above)
                 </label>
                 <textarea
                   rows={4}
                   value={vaultCodesText}
                   onChange={(e) => setVaultCodesText(e.target.value)}
-                  placeholder={'BDMB-Q-S-03861208-XXXX\nBDMB-Q-S-03861209-YYYY'}
+                  placeholder={'BDMB-Q-S-03861208 5495-1729-9179-6463\nBDMB-Q-S-03807624 1293-1139-6447-9222'}
                   className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
                 />
               </div>

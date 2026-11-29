@@ -8,6 +8,7 @@ import {
   Search,
   Send,
   Server,
+  Sparkles,
   X,
   XCircle,
 } from 'lucide-react';
@@ -286,20 +287,63 @@ export function OrdersManager() {
       });
 
       await batch.commit();
+
+      let finalOrderStatus: OrderStatus = nextOrderStatus;
+      let resolvedVoucher = '';
+      let finalMsg = msg;
+      if (decision === 'approved') {
+        try {
+          const vRes = await adminFetch(
+            `/api/admin/orders/${encodeURIComponent(order.id)}/ensure-voucher`,
+            {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({allowAutoGenerate: true, completeIfFulfilled: true}),
+            },
+          );
+          if (vRes.ok) {
+            const vData = (await vRes.json()) as {voucherCode?: string; completed?: boolean};
+            if (vData.voucherCode) {
+              resolvedVoucher = vData.voucherCode.trim();
+              setVoucherCode(resolvedVoucher);
+              if (vData.completed) {
+                finalOrderStatus = 'completed';
+                finalMsg = `Payment verified & voucher code delivered automatically (${resolvedVoucher}).`;
+              }
+            }
+          }
+        } catch {
+          // keep payment verified even if ensure-voucher call fails
+        }
+      }
+
+      setSelectedOrder((prev) =>
+        prev && prev.id === order.id
+          ? {
+              ...prev,
+              paymentStatus: nextPaymentStatus,
+              orderStatus: finalOrderStatus,
+              ...(resolvedVoucher ? {voucherCode: resolvedVoucher} : {}),
+            }
+          : prev,
+      );
+
       const notifyRes = await notifyCustomerOrderUpdate({
         order,
-        orderStatus: nextOrderStatus,
+        orderStatus: finalOrderStatus,
         paymentStatus: nextPaymentStatus,
-        note: msg,
+        voucherCode: resolvedVoucher || undefined,
+        note: finalMsg,
       });
       const channels = [
         notifyRes.emailSent ? 'Email' : '',
         notifyRes.telegramSent ? 'Telegram' : '',
       ].filter(Boolean);
       setFeedback(
-        `Payment marked as ${nextPaymentStatus}.${
-          channels.length ? ` Customer notified via ${channels.join(' & ')}.` : ''
-        }`,
+        (resolvedVoucher
+          ? `Payment verified & Redeem Code auto-delivered (${resolvedVoucher})!`
+          : `Payment marked as ${nextPaymentStatus}.`) +
+          (channels.length ? ` Customer notified via ${channels.join(' & ')}.` : ''),
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `orders/${order.id}`);
@@ -317,11 +361,35 @@ export function OrdersManager() {
     setProcessingId(order.id);
     setFeedback('');
     try {
+      let resolvedVoucherCode = voucherCode.trim().slice(0, 500);
+      if (nextStatus === 'completed' && !resolvedVoucherCode) {
+        try {
+          const vRes = await adminFetch(
+            `/api/admin/orders/${encodeURIComponent(order.id)}/ensure-voucher`,
+            {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({allowAutoGenerate: true}),
+            },
+          );
+          if (vRes.ok) {
+            const vData = (await vRes.json()) as {voucherCode?: string};
+            if (vData.voucherCode) {
+              resolvedVoucherCode = vData.voucherCode.trim().slice(0, 500);
+              setVoucherCode(resolvedVoucherCode);
+            }
+          }
+        } catch {
+          // continue completion even if ensure-voucher call fails
+        }
+      }
+
       const refundedAmount = await runTransaction(db, async (tx) => {
         const orderRef = doc(db, 'orders', order.id);
         const orderSnap = await tx.get(orderRef);
         const freshOrder = orderSnap.exists() ? (orderSnap.data() as Order) : order;
         const now = serverTimestamp();
+        const finalVoucher = resolvedVoucherCode || String(freshOrder.voucherCode || '').trim();
 
         const isWalletOrder =
           freshOrder.paymentType === 'wallet' || freshOrder.paymentMethodId === 'wallet';
@@ -352,7 +420,9 @@ export function OrdersManager() {
         const statusMessages: Record<OrderStatus, string> = {
           pending: 'Order is pending review.',
           processing: 'Top-up is currently being fulfilled to your Player UID.',
-          completed: 'Diamonds / voucher fulfilled to your Player UID. Thank you!',
+          completed: finalVoucher
+            ? `Order completed! Redeem/Voucher Code: ${finalVoucher}`
+            : 'Diamonds / voucher fulfilled to your Player UID. Thank you!',
           cancelled:
             credited > 0
               ? `${adminNote ? `${adminNote} — ` : ''}${formatCurrency(credited)} has been refunded to your Wallet Balance.`
@@ -366,7 +436,7 @@ export function OrdersManager() {
 
         const orderPatch: Record<string, unknown> = {
           orderStatus: nextStatus,
-          voucherCode: voucherCode.trim().slice(0, 500),
+          voucherCode: finalVoucher,
           adminNote: adminNote.slice(0, 1000),
           notificationMessage: msg.slice(0, 500),
           updatedAt: now,
@@ -416,7 +486,7 @@ export function OrdersManager() {
           details:
             credited > 0
               ? `Cancelled wallet order and refunded ${formatCurrency(credited)} to customer wallet. Note: ${adminNote}`
-              : `Set status=${nextStatus}. Note: ${adminNote}`,
+              : `Set status=${nextStatus}${finalVoucher ? ` (Voucher: ${finalVoucher})` : ''}. Note: ${adminNote}`,
           createdAt: now,
         });
 
@@ -424,17 +494,28 @@ export function OrdersManager() {
       });
 
       if (nextStatus === 'completed') {
-        await adminFetch(`/api/admin/orders/${encodeURIComponent(order.id)}/complete-effects`, {
-          method: 'POST',
-        }).catch(() => null);
+        const effRes = await adminFetch(
+          `/api/admin/orders/${encodeURIComponent(order.id)}/complete-effects`,
+          {method: 'POST'},
+        ).catch(() => null);
+        if (effRes?.ok) {
+          const effData = (await effRes.json().catch(() => ({}))) as {voucherCode?: string};
+          if (!resolvedVoucherCode && effData.voucherCode) {
+            resolvedVoucherCode = effData.voucherCode;
+            setVoucherCode(effData.voucherCode);
+          }
+        }
       }
 
+      const finalNotifVoucher = resolvedVoucherCode || String(order.voucherCode || '').trim();
       const tgStatusMsg =
         notifText.trim() ||
         (nextStatus === 'cancelled'
           ? adminNote.trim() || 'Order cancelled by administrator.'
           : nextStatus === 'completed'
-            ? 'Diamonds / voucher fulfilled to your Player UID.'
+            ? finalNotifVoucher
+              ? `Order completed! Redeem/Voucher Code: ${finalNotifVoucher}`
+              : 'Diamonds / voucher fulfilled to your Player UID.'
             : nextStatus === 'processing'
               ? 'Top-up is currently being fulfilled to your Player UID.'
               : '');
@@ -443,7 +524,7 @@ export function OrdersManager() {
         order,
         orderStatus: nextStatus,
         paymentStatus: order.paymentStatus,
-        voucherCode: voucherCode.trim(),
+        voucherCode: finalNotifVoucher,
         note: tgStatusMsg,
       });
       const channels = [
@@ -454,11 +535,39 @@ export function OrdersManager() {
       setFeedback(
         (refundedAmount > 0
           ? `Order cancelled & ${formatCurrency(refundedAmount)} automatically refunded to customer wallet.`
-          : `Order status updated to ${nextStatus}.`) +
-          (channels.length ? ` Customer notified via ${channels.join(' & ')}.` : ''),
+          : `Order status updated to ${nextStatus}.${
+              finalNotifVoucher ? ` Redeem Code: ${finalNotifVoucher}` : ''
+            }`) + (channels.length ? ` Customer notified via ${channels.join(' & ')}.` : ''),
       );
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `orders/${order.id}`);
+    } finally {
+      setProcessingId(null);
+    }
+  };
+
+  const handleGenerateInlinePin = async (order: Order) => {
+    if (!adminUser || !canOrders) return;
+    setProcessingId(order.id);
+    setFeedback('');
+    try {
+      const res = await adminFetch(
+        `/api/admin/orders/${encodeURIComponent(order.id)}/generate-pin`,
+        {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({prefix: 'BDMB-Q-S', saveToOrder: false}),
+        },
+      );
+      const data = (await res.json()) as {ok?: boolean; voucherCode?: string; error?: string};
+      if (!res.ok || !data.voucherCode) {
+        setFeedback(data.error || 'Could not generate UniPin redeem code.');
+        return;
+      }
+      setVoucherCode(data.voucherCode);
+      setFeedback(`Generated UniPin Redeem Code: ${data.voucherCode} — Click "Mark Completed" to deliver.`);
+    } catch {
+      setFeedback('Network error while generating UniPin redeem code.');
     } finally {
       setProcessingId(null);
     }
@@ -847,15 +956,24 @@ export function OrdersManager() {
             <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
               <div>
                 <label className="block text-xs font-medium mb-1">
-                  Deliver Voucher Code / Redeem PIN (Appears in customer My Codes)
+                  Deliver Voucher Code / Redeem PIN (Appears in customer My Codes — auto-generated on completion for UniPin/Vouchers if left blank)
                 </label>
-                <input
-                  type="text"
-                  value={voucherCode}
-                  onChange={(e) => setVoucherCode(e.target.value)}
-                  placeholder="Optional e.g. BDMB-Q-S-03861208..."
-                  className="w-full px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                />
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={voucherCode}
+                    onChange={(e) => setVoucherCode(e.target.value)}
+                    placeholder="Auto-fills on Complete or click Auto-Generate..."
+                    className="flex-1 px-3 py-2 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                  <button
+                    type="button"
+                    disabled={processingId === selectedOrder.id}
+                    onClick={() => void handleGenerateInlinePin(selectedOrder)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-700 text-white text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50">
+                    <Sparkles className="w-3.5 h-3.5" /> Auto-Generate PIN
+                  </button>
+                </div>
               </div>
               <div>
                 <label className="block text-xs font-medium mb-1">

@@ -101,6 +101,33 @@ service cloud.firestore {
         data.updatedAt is timestamp && data.updatedAt == request.time;
     }
 
+    function isValidActiveNotice(data) {
+      return data.keys().hasAll([
+          'broadcastId', 'title', 'subHeading', 'banglaMessage',
+          'englishMessage', 'currentStatus', 'resumeTime',
+          'severity', 'isActive', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'broadcastId', 'title', 'subHeading', 'banglaMessage',
+          'englishMessage', 'currentStatus', 'resumeTime',
+          'severity', 'ctaText', 'websiteUrl', 'isActive',
+          'updatedAt', 'updatedBy'
+        ]) &&
+        data.broadcastId is string && data.broadcastId.size() <= 128 &&
+        data.title is string && data.title.size() <= 200 &&
+        data.subHeading is string && data.subHeading.size() <= 300 &&
+        data.banglaMessage is string && data.banglaMessage.size() <= 4000 &&
+        data.englishMessage is string && data.englishMessage.size() <= 4000 &&
+        data.currentStatus is string && data.currentStatus.size() <= 300 &&
+        data.resumeTime is string && data.resumeTime.size() <= 200 &&
+        data.severity in ['Informational', 'Warning', 'Critical'] &&
+        (!('ctaText' in data) || (data.ctaText is string && data.ctaText.size() <= 80)) &&
+        (!('websiteUrl' in data) || (data.websiteUrl is string && data.websiteUrl.size() <= 300)) &&
+        data.isActive is bool &&
+        data.updatedAt is timestamp && data.updatedAt == request.time &&
+        (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 160));
+    }
+
     function isValidCategory(data) {
       return data.keys().hasAll(['id', 'name', 'slug', 'description', 'imageUrl', 'displayOrder', 'active', 'updatedAt']) &&
         data.keys().hasOnly(['id', 'name', 'slug', 'description', 'imageUrl', 'displayOrder', 'active', 'updatedAt']) &&
@@ -485,8 +512,14 @@ service cloud.firestore {
     match /settings/{settingId} {
       allow get: if isValidId(settingId);
       allow list: if false;
-      allow create: if isValidId(settingId) && hasPerm('customization') && isValidSiteSettings(incoming());
-      allow update: if isValidId(settingId) && hasPerm('customization') && isValidSiteSettings(incoming());
+      allow create: if isValidId(settingId) && (
+        (settingId == 'site' && hasPerm('customization') && isValidSiteSettings(incoming())) ||
+        (settingId == 'activeNotice' && (hasPerm('customization') || hasPerm('settings')) && isValidActiveNotice(incoming()))
+      );
+      allow update: if isValidId(settingId) && (
+        (settingId == 'site' && hasPerm('customization') && isValidSiteSettings(incoming())) ||
+        (settingId == 'activeNotice' && (hasPerm('customization') || hasPerm('settings')) && isValidActiveNotice(incoming()))
+      );
       allow delete: if false;
     }
 
@@ -910,6 +943,15 @@ service cloud.firestore {
     match /pushSubscriptions/{subId} {
       allow get: if isValidId(subId) && isSignedIn() && (existing().customerUid == request.auth.uid || isStaff());
       allow list: if isSignedIn() && (resource.data.customerUid == request.auth.uid || isStaff());
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Broadcast History Logs (Server-written, read-only for staff)
+    match /broadcastHistory/{broadcastId} {
+      allow get: if isValidId(broadcastId) && isStaff();
+      allow list: if isStaff();
       allow create: if false;
       allow update: if false;
       allow delete: if false;

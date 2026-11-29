@@ -9,6 +9,12 @@ export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 
 export const SUPER_ADMIN_EMAIL = 'nahidulislamnahid9880@gmail.com';
+export const PUBLIC_STORE_URL = (
+  (import.meta as unknown as {env?: Record<string, string>}).env?.VITE_PUBLIC_SITE_URL ||
+  'https://munaftopup.onrender.com'
+)
+  .trim()
+  .replace(/\/$/, '');
 
 export enum OperationType {
   CREATE = 'create',

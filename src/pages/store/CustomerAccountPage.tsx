@@ -38,6 +38,7 @@ import {useToast} from '../../contexts/ToastContext';
 import {useBrowserPushAlerts} from '../../hooks/useBrowserPushAlerts';
 import {
   OperationType,
+  PUBLIC_STORE_URL,
   db,
   formatCurrency,
   handleFirestoreError,
@@ -403,7 +404,7 @@ export function CustomerAccountPage() {
         : programConfig.resellerSpendThreshold;
   const tierProgressPct = Math.min(100, Math.round((totalSpent / Math.max(1, nextThreshold)) * 100));
   const referralUrl = customerProfile?.referralCode
-    ? `${window.location.origin}/?ref=${customerProfile.referralCode}`
+    ? `${PUBLIC_STORE_URL}/?ref=${customerProfile.referralCode}`
     : '';
 
   return (

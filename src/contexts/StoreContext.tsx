@@ -4,6 +4,7 @@ import {OperationType, db, handleFirestoreError, testConnection} from '../lib/fi
 import {DEFAULT_PROGRAM_CONFIG} from '../lib/pricing';
 import {DEFAULT_SITE_SHELL} from '../lib/seedData';
 import type {
+  ActiveWebsiteNotice,
   Category,
   Coupon,
   FlashSale,
@@ -15,6 +16,7 @@ import type {
 
 interface StoreContextValue {
   siteSettings: SiteSettings;
+  activeNotice: ActiveWebsiteNotice | null;
   categories: Category[];
   products: Product[];
   paymentMethods: PaymentMethod[];
@@ -29,6 +31,7 @@ const StoreContext = createContext<StoreContextValue | null>(null);
 
 export function StoreProvider({children}: {children: React.ReactNode}) {
   const [siteSettings, setSiteSettings] = useState<SiteSettings>(DEFAULT_SITE_SHELL);
+  const [activeNotice, setActiveNotice] = useState<ActiveWebsiteNotice | null>(null);
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethod[]>([]);
@@ -67,6 +70,20 @@ export function StoreProvider({children}: {children: React.ReactNode}) {
       },
       (err) => {
         handleFirestoreError(err, OperationType.GET, 'settings/site');
+      },
+    );
+
+    const unsubActiveNotice = onSnapshot(
+      doc(db, 'settings', 'activeNotice'),
+      (snap) => {
+        if (snap.exists()) {
+          setActiveNotice(snap.data() as ActiveWebsiteNotice);
+        } else {
+          setActiveNotice(null);
+        }
+      },
+      (err) => {
+        console.warn('[activeNotice] subscription warning:', err.message);
       },
     );
 
@@ -123,6 +140,7 @@ export function StoreProvider({children}: {children: React.ReactNode}) {
 
     return () => {
       unsubSettings();
+      unsubActiveNotice();
       unsubCategories();
       unsubProducts();
       unsubPayments();
@@ -151,6 +169,7 @@ export function StoreProvider({children}: {children: React.ReactNode}) {
     <StoreContext.Provider
       value={{
         siteSettings,
+        activeNotice,
         categories,
         products,
         paymentMethods,

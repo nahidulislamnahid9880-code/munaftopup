@@ -4,6 +4,10 @@ import {FieldValue, type Firestore} from 'firebase-admin/firestore';
 import * as webpush from 'web-push';
 import {
   dispatchDistributorWithLog,
+  findUnusedVoucherPinRef,
+  generateUniPinRedeemCode,
+  isAutoGenerateVoucherEnabled,
+  isVoucherOrUniPinOrder,
   normalizeCommerceSettings,
   settleOrderCompletionEffects,
   type CommerceDeps,
@@ -1509,16 +1513,9 @@ export function registerFeatureRoutes(app: Express, deps: FeatureDeps): void {
     }
 
     try {
-      const [prodSnap, flashSnap, unusedPinsSnap] = await Promise.all([
+      const [prodSnap, flashSnap] = await Promise.all([
         deps.adminDb.collection('products').doc(productId).get(),
         deps.adminDb.collection('flashSales').where('productId', '==', productId).get(),
-        deps.adminDb
-          .collection('voucherStock')
-          .where('productId', '==', productId)
-          .where('packageId', '==', packageId)
-          .where('status', '==', 'unused')
-          .limit(6)
-          .get(),
       ]);
 
       if (!prodSnap.exists || prodSnap.data()?.active === false) {
@@ -1563,8 +1560,9 @@ export function registerFeatureRoutes(app: Express, deps: FeatureDeps): void {
           return true;
         });
 
-      const candidatePinRef = !unusedPinsSnap.empty ? unusedPinsSnap.docs[0].ref : null;
-      const remainingPinsAfterClaim = Math.max(0, unusedPinsSnap.size - 1);
+      const pinLookup = await findUnusedVoucherPinRef(deps.adminDb, productId, packageId, selectedPkg.name);
+      const candidatePinRef = pinLookup.pinRef;
+      const remainingPinsAfterClaim = pinLookup.remainingAfter;
 
       const orderId = `ord_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
       const orderNumber = `MV-${Math.floor(100000 + Math.random() * 900000)}`;
@@ -1602,10 +1600,21 @@ export function registerFeatureRoutes(app: Express, deps: FeatureDeps): void {
         const remainingWalletBalance = Number((curBal - totalAmount).toFixed(2));
 
         let voucherCode = '';
+        let voucherSource: 'vault' | 'auto_generated' | '' = '';
         let orderStatus: 'processing' | 'completed' = 'processing';
         if (pinSnap?.exists && pinSnap.data()?.status === 'unused') {
           voucherCode = String(pinSnap.data()?.code || '').trim();
-          if (voucherCode) orderStatus = 'completed';
+          if (voucherCode) {
+            voucherSource = 'vault';
+            orderStatus = 'completed';
+          }
+        } else if (
+          isVoucherOrUniPinOrder(product.name, selectedPkg.name, product as unknown as Record<string, unknown>) &&
+          isAutoGenerateVoucherEnabled(deps.getCommerceDeps(), product as unknown as Record<string, unknown>)
+        ) {
+          voucherCode = generateUniPinRedeemCode();
+          voucherSource = 'auto_generated';
+          orderStatus = 'completed';
         }
 
         const now = FieldValue.serverTimestamp();
@@ -1619,7 +1628,7 @@ export function registerFeatureRoutes(app: Express, deps: FeatureDeps): void {
           lastUsedAt: now,
         });
 
-        if (voucherCode && candidatePinRef) {
+        if (voucherSource === 'vault' && voucherCode && candidatePinRef) {
           tx.update(candidatePinRef, {
             status: 'claimed',
             claimedOrderId: orderId,
@@ -1689,6 +1698,7 @@ export function registerFeatureRoutes(app: Express, deps: FeatureDeps): void {
           orderNumber,
           orderStatus,
           voucherCode,
+          voucherSource,
           totalAmount,
           remainingWalletBalance,
           productName: product.name,
@@ -1696,7 +1706,7 @@ export function registerFeatureRoutes(app: Express, deps: FeatureDeps): void {
         };
       });
 
-      if (outcome.voucherCode && remainingPinsAfterClaim < 5) {
+      if (outcome.voucherSource === 'vault' && outcome.voucherCode && remainingPinsAfterClaim < 5) {
         void alertLowVoucherStock(deps, {
           productId: product.id,
           productName: outcome.productName,

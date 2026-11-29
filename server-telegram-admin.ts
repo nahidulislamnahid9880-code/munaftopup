@@ -3,6 +3,10 @@ import type {Firestore} from 'firebase-admin/firestore';
 import {FieldValue} from 'firebase-admin/firestore';
 import {
   dispatchDistributorWithLog,
+  findUnusedVoucherPinRef,
+  generateUniPinRedeemCode,
+  isAutoGenerateVoucherEnabled,
+  isVoucherOrUniPinOrder,
   normalizeCommerceSettings,
   reconcilePendingTransactionsForSms,
   settleOrderCompletionEffects,
@@ -826,6 +830,8 @@ async function executeAdminOrderAction(
     }
 
     let candidatePinRef: FirebaseFirestore.DocumentReference | null = null;
+    let remainingAfterVault = 0;
+    let autoGenVoucherFallback = '';
     if (action === 'vp') {
       const preSnap = await deps.adminDb.collection('orders').doc(orderId).get();
       if (!preSnap.exists) return {ok: false, msg: 'Order not found'};
@@ -835,20 +841,45 @@ async function executeAdminOrderAction(
       }
       const productId = String(pre.productId || '').trim();
       const packageId = String(pre.packageId || '').trim();
-      if (!productId || !packageId) {
+      const packageName = String(pre.packageName || '').trim();
+      if (!productId || (!packageId && !packageName)) {
         return {ok: false, msg: '⚠️ Order missing productId/packageId for PIN vault'};
       }
-      const pinsSnap = await deps.adminDb
-        .collection('voucherStock')
-        .where('productId', '==', productId)
-        .where('packageId', '==', packageId)
-        .where('status', '==', 'unused')
-        .limit(1)
-        .get();
-      if (pinsSnap.empty) {
+      const pinLookup = await findUnusedVoucherPinRef(deps.adminDb, productId, packageId, packageName);
+      if (!pinLookup.pinRef) {
         return {ok: false, msg: '⚠️ এই প্যাকেজের জন্য Voucher Vault-এ কোনো আনইউজড PIN নেই!'};
       }
-      candidatePinRef = pinsSnap.docs[0].ref;
+      candidatePinRef = pinLookup.pinRef;
+      remainingAfterVault = pinLookup.remainingAfter;
+    } else if ((action === 'cp' && !extraInput) || action === 'ap') {
+      const preSnap = await deps.adminDb.collection('orders').doc(orderId).get();
+      if (preSnap.exists) {
+        const pre = preSnap.data() as Record<string, unknown>;
+        const existingVoucher = String(pre.voucherCode || '').trim();
+        if (!existingVoucher) {
+          const productId = String(pre.productId || '').trim();
+          const packageId = String(pre.packageId || '').trim();
+          const packageName = String(pre.packageName || '').trim();
+          const [pinLookup, prodSnap] = await Promise.all([
+            findUnusedVoucherPinRef(deps.adminDb, productId, packageId, packageName),
+            productId
+              ? deps.adminDb.collection('products').doc(productId).get()
+              : Promise.resolve(null),
+          ]);
+          if (pinLookup.pinRef) {
+            candidatePinRef = pinLookup.pinRef;
+            remainingAfterVault = pinLookup.remainingAfter;
+          } else {
+            const productDoc = prodSnap?.exists ? (prodSnap.data() as Record<string, unknown>) : null;
+            if (
+              isVoucherOrUniPinOrder(pre.productName, pre.packageName, productDoc) &&
+              isAutoGenerateVoucherEnabled(deps.getCommerceDeps(), productDoc)
+            ) {
+              autoGenVoucherFallback = generateUniPinRedeemCode();
+            }
+          }
+        }
+      }
     }
 
     const txResult = await deps.adminDb.runTransaction(async (tx) => {
@@ -902,11 +933,32 @@ async function executeAdminOrderAction(
       let refundedAmount = 0;
       let message = String(o.notificationMessage || '');
       let nextVoucher = String(o.voucherCode || '');
+      let claimedFromVault = false;
 
       if (action === 'ap') {
         nextPaymentStatus = 'verified';
-        nextOrderStatus = curOrderStatus === 'pending' ? 'processing' : curOrderStatus;
-        message = 'Payment verified via Telegram Admin Panel. Your top-up is now processing.';
+        if (!nextVoucher) {
+          if (pinSnap?.exists && pinSnap.data()?.status === 'unused' && pinSnap.data()?.code && candidatePinRef) {
+            nextVoucher = String(pinSnap.data()?.code || '').trim();
+            claimedFromVault = true;
+            tx.update(candidatePinRef, {
+              status: 'claimed',
+              claimedOrderId: snap.id,
+              claimedOrderNumber: orderNumber,
+              claimedAt: now,
+            });
+          } else if (autoGenVoucherFallback) {
+            nextVoucher = autoGenVoucherFallback;
+          }
+        }
+        nextOrderStatus = nextVoucher
+          ? 'completed'
+          : curOrderStatus === 'pending'
+            ? 'processing'
+            : curOrderStatus;
+        message = nextVoucher
+          ? `Payment verified & Redeem/Voucher Code delivered: ${nextVoucher}`
+          : 'Payment verified via Telegram Admin Panel. Your top-up is now processing.';
       } else if (action === 'rp') {
         nextPaymentStatus = 'rejected';
         nextOrderStatus = 'cancelled';
@@ -919,6 +971,7 @@ async function executeAdminOrderAction(
           return {ok: false as const, error: 'Selected PIN was already claimed. Try again!'};
         }
         nextVoucher = String(pinSnap.data()?.code || '').trim();
+        claimedFromVault = true;
         nextOrderStatus = 'completed';
         message = `Order completed! Redeem/Voucher Code: ${nextVoucher}`;
         tx.update(candidatePinRef!, {
@@ -928,7 +981,22 @@ async function executeAdminOrderAction(
           claimedAt: now,
         });
       } else if (action === 'cp') {
-        if (extraInput) nextVoucher = extraInput.trim().slice(0, 500);
+        if (extraInput) {
+          nextVoucher = extraInput.trim().slice(0, 500);
+        } else if (!nextVoucher) {
+          if (pinSnap?.exists && pinSnap.data()?.status === 'unused' && pinSnap.data()?.code && candidatePinRef) {
+            nextVoucher = String(pinSnap.data()?.code || '').trim();
+            claimedFromVault = true;
+            tx.update(candidatePinRef, {
+              status: 'claimed',
+              claimedOrderId: snap.id,
+              claimedOrderNumber: orderNumber,
+              claimedAt: now,
+            });
+          } else if (autoGenVoucherFallback) {
+            nextVoucher = autoGenVoucherFallback;
+          }
+        }
         nextOrderStatus = 'completed';
         message = nextVoucher
           ? `Order completed! Redeem/Voucher Code: ${nextVoucher}`
@@ -1037,6 +1105,7 @@ async function executeAdminOrderAction(
         paymentMethodName: String(o.paymentMethodName || ''),
         trxId: String(o.trxId || ''),
         voucherCode: nextVoucher,
+        claimedFromVault,
         paymentStatus: nextPaymentStatus,
         orderStatus: nextOrderStatus,
         message,
@@ -1067,26 +1136,14 @@ async function executeAdminOrderAction(
       }
     }
 
-    if (action === 'vp' && txResult.productId && txResult.packageId && deps.adminDb) {
-      void deps.adminDb
-        .collection('voucherStock')
-        .where('productId', '==', txResult.productId)
-        .where('packageId', '==', txResult.packageId)
-        .where('status', '==', 'unused')
-        .get()
-        .then((remSnap) => {
-          if (remSnap.size < 5) {
-            return deps.getCommerceDeps().onLowVoucherStock?.({
-              productId: txResult.productId,
-              productName: txResult.productName,
-              packageId: txResult.packageId,
-              packageName: txResult.packageName,
-              remaining: remSnap.size,
-            });
-          }
-          return undefined;
-        })
-        .catch(() => null);
+    if (txResult.claimedFromVault && remainingAfterVault < 5 && txResult.productId && deps.adminDb) {
+      void deps.getCommerceDeps().onLowVoucherStock?.({
+        productId: txResult.productId,
+        productName: txResult.productName,
+        packageId: txResult.packageId,
+        packageName: txResult.packageName,
+        remaining: remainingAfterVault,
+      });
     }
 
     const [emailRes, tgRes] = await Promise.all([

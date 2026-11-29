@@ -1,4 +1,5 @@
 import React, {useCallback, useEffect, useState} from 'react';
+import {Link} from 'react-router-dom';
 import {
   Activity,
   ArrowDown,
@@ -945,9 +946,16 @@ export function AdminSettings() {
             onSubmit={handleSaveSystemSettings}
             className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-6">
             <div className="space-y-4">
-              <h2 className="text-base font-bold font-display flex items-center gap-2">
-                <Mail className="w-4 h-4 text-blue-600" /> Server SMTP &amp; Email Alerts
-              </h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-bold font-display flex items-center gap-2">
+                  <Mail className="w-4 h-4 text-blue-600" /> Server SMTP &amp; Email Alerts
+                </h2>
+                <Link
+                  to="/admin/customization#broadcast-notice"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 text-xs font-semibold hover:bg-blue-100 dark:hover:bg-blue-950/70">
+                  <Send className="w-3.5 h-3.5" /> Broadcast Email &amp; Live Website Notice &rarr;
+                </Link>
+              </div>
               <p className="text-xs text-slate-600 dark:text-slate-400">
                 Customer orders, support complaints/tickets, and wallet deposits automatically notify the recipient email below. When <code className="font-mono">BREVO_API_KEY</code> and <code className="font-mono">BREVO_SENDER_EMAIL</code> are set, emails are sent over HTTPS via Brevo REST API (recommended on Render to bypass SMTP port limits). Otherwise Nodemailer SMTP is used.
               </p>

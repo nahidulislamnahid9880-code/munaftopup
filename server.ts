@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import dotenv from 'dotenv';
@@ -20,6 +21,10 @@ import {
 } from './server-telegram-admin.ts';
 import {
   DEFAULT_COMMERCE_SETTINGS,
+  findUnusedVoucherPinRef,
+  generateUniPinRedeemCode,
+  isAutoGenerateVoucherEnabled,
+  isVoucherOrUniPinOrder,
   normalizeCommerceSettings,
   reconcilePendingTransactionsForSms,
   registerCommerceRoutes,
@@ -41,6 +46,13 @@ import {
   validateSafeExternalUrl,
   type FeatureDeps,
 } from './server-features.ts';
+import {
+  DEFAULT_BRAND_WEBSITE_URL,
+  DEFAULT_CTA_TEXT,
+  generateBroadcastEmailHtml,
+  generateBroadcastEmailText,
+  sanitizeBroadcastUrl,
+} from './src/lib/broadcastTemplate.ts';
 
 dotenv.config();
 
@@ -147,6 +159,7 @@ interface SystemSettingsStore {
   playerLookupBaseUrl?: string;
   playerLookupApiKey?: string;
   autoApproveReviews?: boolean;
+  autoGenerateVoucherIfEmpty?: boolean;
   vapidPublicKey?: string;
   vapidPrivateKey?: string;
   commerce?: CommerceSettings;
@@ -323,6 +336,7 @@ function defaultStore(): AdminStoreData {
       playerLookupBaseUrl: '',
       playerLookupApiKey: '',
       autoApproveReviews: false,
+      autoGenerateVoucherIfEmpty: true,
       commerce: {...DEFAULT_COMMERCE_SETTINGS},
       updatedAt: now,
     },
@@ -2724,9 +2738,26 @@ async function verifyAndCompleteTelegramOrder(params: {
   const tgUid = `tg_${chatId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
 
   try {
+    const [pinLookup, prodSnap] = await Promise.all([
+      findUnusedVoucherPinRef(adminDb, selected.productId, selected.packageId, selected.packageName),
+      adminDb.collection('products').doc(selected.productId).get(),
+    ]);
+    const candidatePinRef = pinLookup.pinRef;
+    const remainingStockAfterClaim = pinLookup.remainingAfter;
+    const productDoc = prodSnap.exists ? (prodSnap.data() as Record<string, unknown>) : null;
+    const autoGenTgFallback =
+      !candidatePinRef &&
+      isVoucherOrUniPinOrder(selected.productName, selected.packageName, productDoc) &&
+      isAutoGenerateVoucherEnabled(getCommerceDeps(), productDoc)
+        ? generateUniPinRedeemCode()
+        : '';
+
     const outcome = await adminDb.runTransaction(async (tx) => {
       const smsRef = adminDb!.collection('sms_payments').doc(trxId);
-      const smsSnap = await tx.get(smsRef);
+      const [smsSnap, pinSnap] = await Promise.all([
+        tx.get(smsRef),
+        candidatePinRef ? tx.get(candidatePinRef) : Promise.resolve(null),
+      ]);
 
       if (!smsSnap.exists) {
         return {ok: false as const, code: 'NOT_FOUND' as const};
@@ -2760,17 +2791,39 @@ async function verifyAndCompleteTelegramOrder(params: {
         return {ok: false as const, code: 'ALREADY_USED' as const};
       }
 
+      let claimedVoucherCode = '';
+      let voucherSource: 'vault' | 'auto_generated' | '' = '';
+      if (pinSnap?.exists && pinSnap.data()?.status === 'unused' && pinSnap.data()?.code && candidatePinRef) {
+        claimedVoucherCode = String(pinSnap.data()?.code || '').trim();
+        if (claimedVoucherCode) voucherSource = 'vault';
+      } else if (autoGenTgFallback) {
+        claimedVoucherCode = autoGenTgFallback;
+        voucherSource = 'auto_generated';
+      }
+
       const orderId = `ord_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
       const orderNumber = `SV-${Math.floor(100000 + Math.random() * 900000)}`;
       const now = FieldValue.serverTimestamp();
       const maskedUid =
         playerUid.length > 4 ? `${playerUid.slice(0, 2)}***${playerUid.slice(-2)}` : playerUid;
+      const notifMsg = claimedVoucherCode
+        ? `Payment verified automatically & voucher code delivered (${claimedVoucherCode}).`
+        : 'Payment verified automatically via Telegram Business Bot. Order completed!';
 
       tx.update(smsRef, {
         used: true,
         usedAt: now,
         usedOrderNumber: orderNumber,
       });
+
+      if (voucherSource === 'vault' && claimedVoucherCode && candidatePinRef) {
+        tx.update(candidatePinRef, {
+          status: 'claimed',
+          claimedOrderId: orderId,
+          claimedOrderNumber: orderNumber,
+          claimedAt: now,
+        });
+      }
 
       tx.set(adminDb!.collection('orders').doc(orderId), {
         id: orderId,
@@ -2796,12 +2849,17 @@ async function verifyAndCompleteTelegramOrder(params: {
         trxId,
         trxKey,
         screenshotUrl: '',
-        voucherCode: '',
+        voucherCode: claimedVoucherCode,
         walletRefunded: false,
         paymentStatus: 'verified',
         orderStatus: 'completed',
-        adminNote: `Auto-verified via ${methodName} SMS (৳${paidAmount}) on Telegram Business Bot`,
-        notificationMessage: 'Payment verified automatically via Telegram Business Bot. Order completed!',
+        adminNote:
+          voucherSource === 'vault'
+            ? `Auto-verified via ${methodName} SMS (৳${paidAmount}) & delivered Vault PIN on Telegram Bot`
+            : voucherSource === 'auto_generated'
+              ? `Auto-verified via ${methodName} SMS (৳${paidAmount}) & auto-generated UniPin code on Telegram Bot`
+              : `Auto-verified via ${methodName} SMS (৳${paidAmount}) on Telegram Business Bot`,
+        notificationMessage: notifMsg,
         createdAt: now,
         updatedAt: now,
         completedAt: now,
@@ -2814,7 +2872,7 @@ async function verifyAndCompleteTelegramOrder(params: {
         playerUidMasked: maskedUid,
         paymentStatus: 'verified',
         orderStatus: 'completed',
-        notificationMessage: 'Payment verified automatically via Telegram Business Bot. Order completed!',
+        notificationMessage: notifMsg,
         createdAt: now,
         updatedAt: now,
       });
@@ -2836,6 +2894,8 @@ async function verifyAndCompleteTelegramOrder(params: {
         orderNumber,
         methodName,
         paidAmount,
+        claimedVoucherCode,
+        voucherSource,
       };
     });
 
@@ -2859,22 +2919,37 @@ async function verifyAndCompleteTelegramOrder(params: {
     botSessions.set(sessionKey, session);
     markNotificationEventSent(`order:${outcome.orderNumber}`);
 
-    const distResult = await dispatchDistributorIfEnabled({
-      orderNumber: outcome.orderNumber,
-      productId: selected.productId,
-      productName: selected.productName,
-      packageId: selected.packageId,
-      packageName: selected.packageName,
-      playerUid,
-      amount: selected.price,
-    });
+    if (outcome.voucherSource === 'vault' && outcome.claimedVoucherCode && remainingStockAfterClaim < 5) {
+      void alertLowVoucherStock(
+        {notifyTelegramAdmins: (txt, rm) => notifyTelegramAdmins(getTelegramAdminDeps(), token, txt, rm), sendAdminNotificationEmail},
+        {
+          productId: selected.productId,
+          productName: selected.productName,
+          packageId: selected.packageId,
+          packageName: selected.packageName,
+          remaining: remainingStockAfterClaim,
+        },
+      );
+    }
+
+    const distResult = outcome.claimedVoucherCode
+      ? {dispatched: false, statusText: 'Fulfilled via Voucher/PIN'}
+      : await dispatchDistributorIfEnabled({
+          orderNumber: outcome.orderNumber,
+          productId: selected.productId,
+          productName: selected.productName,
+          packageId: selected.packageId,
+          packageName: selected.packageName,
+          playerUid,
+          amount: selected.price,
+        });
 
     const store = readStore();
     appendServerLog(
       store,
       'telegram_bot',
       'TELEGRAM_AUTO_ORDER',
-      `Order ${outcome.orderNumber} completed via ${outcome.methodName} TrxID ${trxId} (৳${selected.price})`,
+      `Order ${outcome.orderNumber} completed via ${outcome.methodName} TrxID ${trxId} (৳${selected.price})${outcome.claimedVoucherCode ? ` [Code: ${outcome.claimedVoucherCode}]` : ''}`,
     );
     writeStore(store);
 
@@ -2890,9 +2965,10 @@ async function verifyAndCompleteTelegramOrder(params: {
         {label: 'TrxID', value: trxId},
         {label: 'Player UID', value: playerUid},
         {label: 'Customer', value: `${customerName} (${tgUid})`},
+        ...(outcome.claimedVoucherCode ? [{label: 'Delivered Code', value: outcome.claimedVoucherCode}] : []),
         {
           label: 'Distributor API',
-          value: distResult.dispatched ? `Dispatched (${distResult.statusText})` : 'Not enabled / Manual',
+          value: distResult.dispatched ? `Dispatched (${distResult.statusText})` : distResult.statusText || 'Not enabled / Manual',
         },
         {label: 'Order Status', value: 'completed'},
         {label: 'Time (BD)', value: new Date().toLocaleString('en-US', {timeZone: 'Asia/Dhaka'})},
@@ -2910,6 +2986,7 @@ async function verifyAndCompleteTelegramOrder(params: {
       totalAmount: selected.price,
       paymentMethodName: outcome.methodName,
       trxId,
+      voucherCode: outcome.claimedVoucherCode || undefined,
       customerUid: tgUid,
       chatId,
       businessConnectionId,
@@ -2922,6 +2999,7 @@ async function verifyAndCompleteTelegramOrder(params: {
         `🎮 ${selected.productName} · ${selected.packageName}`,
         `🆔 UID: ${playerUid} | 💰 ৳${selected.price} (${outcome.methodName})`,
         `🔑 TrxID: ${trxId} | Status: Completed ✅`,
+        ...(outcome.claimedVoucherCode ? [`🎁 Code: ${outcome.claimedVoucherCode}`] : []),
       ].join('\n'),
       {inline_keyboard: [[{text: `🔎 Inspect ${outcome.orderNumber}`, callback_data: makeAdminOrderCallback(outcome.orderId)}]]},
     );
@@ -4603,6 +4681,7 @@ async function startServer(): Promise<void> {
         playerLookupBaseUrl: s.playerLookupBaseUrl || '',
         hasPlayerLookupApiKey: Boolean(s.playerLookupApiKey || process.env.PLAYER_LOOKUP_API_KEY),
         autoApproveReviews: Boolean(s.autoApproveReviews),
+        autoGenerateVoucherIfEmpty: s.autoGenerateVoucherIfEmpty !== false,
         updatedAt: s.updatedAt,
       },
     });
@@ -4705,6 +4784,10 @@ async function startServer(): Promise<void> {
         : prev.playerLookupApiKey || '',
       autoApproveReviews:
         body.autoApproveReviews !== undefined ? Boolean(body.autoApproveReviews) : Boolean(prev.autoApproveReviews),
+      autoGenerateVoucherIfEmpty:
+        body.autoGenerateVoucherIfEmpty !== undefined
+          ? Boolean(body.autoGenerateVoucherIfEmpty)
+          : prev.autoGenerateVoucherIfEmpty !== false,
       vapidPublicKey: prev.vapidPublicKey,
       vapidPrivateKey: prev.vapidPrivateKey,
       commerce: normalizeCommerceSettings(prev.commerce),
@@ -4727,6 +4810,7 @@ async function startServer(): Promise<void> {
       customerEmailNotificationsEnabled: store.systemSettings.customerEmailNotificationsEnabled,
       playerLookupBaseUrl: store.systemSettings.playerLookupBaseUrl,
       autoApproveReviews: store.systemSettings.autoApproveReviews,
+      autoGenerateVoucherIfEmpty: store.systemSettings.autoGenerateVoucherIfEmpty,
     });
   });
 
@@ -5124,6 +5208,515 @@ async function startServer(): Promise<void> {
     res.json({ok: true, ...result});
   });
 
+  // =========================================================================
+  // Dual-Publish Broadcast Email (Brevo / SMTP) & Live Website Notice System
+  // =========================================================================
+  const activeBroadcastLocks = new Set<string>();
+
+  const hasBroadcastPermission = (req: AuthedRequest, res: Response): boolean => {
+    const perms = req.adminSession!.permissions;
+    if (req.adminSession!.role !== 'super_admin' && !perms.customization && !perms.settings) {
+      res.status(403).json({error: 'Missing customization or settings permission for broadcast notices'});
+      return false;
+    }
+    return true;
+  };
+
+  const parseBroadcastRequestBody = (rawBody: unknown) => {
+    const b = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
+    const rawId = String(b.broadcastId || '').trim();
+    const broadcastId = /^[a-zA-Z0-9_-]{6,100}$/.test(rawId)
+      ? rawId
+      : `bc_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const rawSeverity = String(b.severity || 'Informational').trim();
+    const severity = (
+      rawSeverity === 'Critical' || rawSeverity === 'Warning' || rawSeverity === 'Informational'
+        ? rawSeverity
+        : 'Informational'
+    ) as 'Informational' | 'Warning' | 'Critical';
+
+    return {
+      broadcastId,
+      subject: String(b.subject || '').trim().slice(0, 200),
+      severity,
+      subHeading: String(b.subHeading || '').trim().slice(0, 300),
+      banglaMessage: String(b.banglaMessage || '').trim().slice(0, 4000),
+      englishMessage: String(b.englishMessage || '').trim().slice(0, 4000),
+      currentStatus: String(b.currentStatus || '').trim().slice(0, 300),
+      resumeTime: String(b.resumeTime || '').trim().slice(0, 200),
+      ctaText: String(b.ctaText || DEFAULT_CTA_TEXT).trim().slice(0, 80) || DEFAULT_CTA_TEXT,
+      websiteUrl: sanitizeBroadcastUrl(
+        typeof b.websiteUrl === 'string' ? b.websiteUrl : undefined,
+        DEFAULT_BRAND_WEBSITE_URL,
+      ).slice(0, 300),
+      sendEmail: b.sendEmail !== false,
+      publishToWebsite: b.publishToWebsite !== false,
+    };
+  };
+
+  const isPlaceholderBroadcastEmail = (email: string): boolean => {
+    const lower = email.toLowerCase();
+    return (
+      lower.endsWith('@telegram.local') ||
+      lower.endsWith('@example.com') ||
+      lower.endsWith('@test.local')
+    );
+  };
+
+  const collectEligibleBroadcastRecipients = async (): Promise<Array<{email: string; name: string}>> => {
+    if (!adminDb) return [];
+    const recipientMap = new Map<string, {email: string; name: string}>();
+    const suspendedEmails = new Set<string>();
+
+    const custSnap = await adminDb.collection('customers').get();
+    for (const d of custSnap.docs) {
+      const data = d.data() as Record<string, unknown>;
+      const validEmail = isValidEmailAddress(String(data.email || ''));
+      if (!validEmail || isPlaceholderBroadcastEmail(validEmail)) continue;
+      if (data.suspended === true) {
+        suspendedEmails.add(validEmail);
+        recipientMap.delete(validEmail);
+        continue;
+      }
+      const cleanName = String(data.displayName || '').trim().slice(0, 100) || 'গ্রাহক';
+      recipientMap.set(validEmail, {email: validEmail, name: cleanName});
+    }
+
+    const orderSnap = await adminDb
+      .collection('orders')
+      .select('customerEmail', 'customerName')
+      .get();
+    for (const d of orderSnap.docs) {
+      const data = d.data() as Record<string, unknown>;
+      const validEmail = isValidEmailAddress(String(data.customerEmail || ''));
+      if (!validEmail || isPlaceholderBroadcastEmail(validEmail) || suspendedEmails.has(validEmail)) {
+        continue;
+      }
+      if (!recipientMap.has(validEmail)) {
+        const cleanName = String(data.customerName || '').trim().slice(0, 100) || 'গ্রাহক';
+        recipientMap.set(validEmail, {email: validEmail, name: cleanName});
+      }
+    }
+
+    return Array.from(recipientMap.values());
+  };
+
+  const serializeTimestampMs = (val: unknown): number => {
+    if (!val) return 0;
+    if (typeof val === 'number') return val;
+    if (typeof val === 'object' && val !== null && 'toMillis' in val && typeof (val as {toMillis: () => number}).toMillis === 'function') {
+      return (val as {toMillis: () => number}).toMillis();
+    }
+    return 0;
+  };
+
+  app.get('/api/admin/broadcast/eligible-count', requireAdmin(), async (req: AuthedRequest, res: Response) => {
+    if (!hasBroadcastPermission(req, res)) return;
+    try {
+      const recipients = await collectEligibleBroadcastRecipients();
+      const cfg = resolveSmtpConfig(readStore());
+      const mailReady = cfg.useBrevo
+        ? Boolean(cfg.brevoSenderEmail)
+        : Boolean(cfg.host && cfg.user && cfg.pass);
+      res.json({
+        ok: true,
+        eligibleCount: recipients.length,
+        mailReady,
+        mailTransport: cfg.mailTransport,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({error: `Failed to calculate eligible recipients: ${msg}`});
+    }
+  });
+
+  app.get('/api/admin/broadcast/history', requireAdmin(), async (req: AuthedRequest, res: Response) => {
+    if (!hasBroadcastPermission(req, res)) return;
+    if (!adminDb) {
+      res.json({ok: true, history: [], activeNotice: null});
+      return;
+    }
+    try {
+      const [histSnap, activeSnap] = await Promise.all([
+        adminDb.collection('broadcastHistory').orderBy('createdAt', 'desc').limit(50).get(),
+        adminDb.collection('settings').doc('activeNotice').get(),
+      ]);
+      const history = histSnap.docs.map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          broadcastId: String(data.broadcastId || d.id),
+          subject: String(data.subject || ''),
+          subHeading: String(data.subHeading || ''),
+          severity: (data.severity || 'Informational') as 'Informational' | 'Warning' | 'Critical',
+          sendEmail: Boolean(data.sendEmail),
+          publishToWebsite: Boolean(data.publishToWebsite),
+          totalRecipients: Number(data.totalRecipients || 0),
+          submittedCount: Number(data.submittedCount || 0),
+          failedCount: Number(data.failedCount || 0),
+          errorSummary: String(data.errorSummary || ''),
+          status: String(data.status || 'completed'),
+          actorEmail: String(data.actorEmail || ''),
+          createdAtMs: serializeTimestampMs(data.createdAt),
+          completedAtMs: serializeTimestampMs(data.completedAt),
+        };
+      });
+      const activeNotice = activeSnap.exists
+        ? {
+            ...(activeSnap.data() as Record<string, unknown>),
+            updatedAtMs: serializeTimestampMs(activeSnap.data()?.updatedAt),
+          }
+        : null;
+      res.json({ok: true, history, activeNotice});
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({error: `Failed to load broadcast history: ${msg}`});
+    }
+  });
+
+  app.post('/api/admin/broadcast/test', requireAdmin(), async (req: AuthedRequest, res: Response) => {
+    if (!hasBroadcastPermission(req, res)) return;
+    const payload = parseBroadcastRequestBody(req.body);
+    if (!payload.subject || !payload.banglaMessage) {
+      res.status(400).json({error: 'Notice Subject and Bangla Message are required to send a test email.'});
+      return;
+    }
+
+    const store = readStore();
+    const cfg = resolveSmtpConfig(store);
+    const transportReady = cfg.useBrevo
+      ? Boolean(cfg.brevoSenderEmail)
+      : Boolean(cfg.host && cfg.user && cfg.pass);
+    if (!transportReady) {
+      res.status(400).json({
+        error: cfg.useBrevo
+          ? 'BREVO_SENDER_EMAIL (or SMTP_USER / EMAIL_USER) is missing while BREVO_API_KEY is set.'
+          : 'Mail transport is not configured. Configure BREVO_API_KEY + BREVO_SENDER_EMAIL or SMTP settings.',
+      });
+      return;
+    }
+
+    const targetEmail =
+      isValidEmailAddress(cfg.toEmail) || isValidEmailAddress(req.adminSession!.email);
+    if (!targetEmail) {
+      res.status(400).json({error: 'No valid admin notification email is configured.'});
+      return;
+    }
+
+    const html = generateBroadcastEmailHtml({
+      customerName: 'রাহিম আহমেদ (Admin Test)',
+      subject: payload.subject,
+      severity: payload.severity,
+      subHeading: payload.subHeading,
+      banglaMessage: payload.banglaMessage,
+      englishMessage: payload.englishMessage,
+      currentStatus: payload.currentStatus,
+      resumeTime: payload.resumeTime,
+      ctaText: payload.ctaText,
+      websiteUrl: payload.websiteUrl,
+    });
+    const text = generateBroadcastEmailText({
+      customerName: 'রাহিম আহমেদ (Admin Test)',
+      subject: payload.subject,
+      severity: payload.severity,
+      subHeading: payload.subHeading,
+      banglaMessage: payload.banglaMessage,
+      englishMessage: payload.englishMessage,
+      currentStatus: payload.currentStatus,
+      resumeTime: payload.resumeTime,
+      ctaText: payload.ctaText,
+      websiteUrl: payload.websiteUrl,
+    });
+
+    try {
+      const transport = await dispatchEmailTransport(cfg, {
+        senderName: 'Munaftopup',
+        toEmail: targetEmail,
+        subject: `[TEST] ${payload.subject}`,
+        text,
+        html,
+      });
+      appendServerLog(
+        store,
+        req.adminSession!.email,
+        'BROADCAST_TEST_EMAIL_SENT',
+        `Sent broadcast test "${payload.subject}" to ${targetEmail} via ${transport.toUpperCase()}`,
+      );
+      writeStore(store);
+      res.json({
+        ok: true,
+        toEmail: targetEmail,
+        transport,
+        statusMessage: `Test email sent to ${targetEmail} via ${transport === 'brevo' ? 'Brevo REST API (HTTPS)' : 'Nodemailer SMTP'}.`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({error: `Test email failed: ${msg}`});
+    }
+  });
+
+  app.post('/api/admin/broadcast/publish', requireAdmin(), async (req: AuthedRequest, res: Response) => {
+    if (!hasBroadcastPermission(req, res)) return;
+    if (!adminDb) {
+      res.status(503).json({error: 'Firebase Admin Firestore is not initialized'});
+      return;
+    }
+
+    const payload = parseBroadcastRequestBody(req.body);
+    if (!payload.sendEmail && !payload.publishToWebsite) {
+      res.status(400).json({error: 'Select at least one delivery target (Email or Website Notice).'});
+      return;
+    }
+    if (!payload.subject || !payload.banglaMessage) {
+      res.status(400).json({error: 'Notice Subject and Bangla Message are required.'});
+      return;
+    }
+
+    if (activeBroadcastLocks.has(payload.broadcastId)) {
+      res.status(409).json({error: 'This broadcast is already in progress. Duplicate send prevented.'});
+      return;
+    }
+
+    const store = readStore();
+    const cfg = resolveSmtpConfig(store);
+    if (payload.sendEmail) {
+      const transportReady = cfg.useBrevo
+        ? Boolean(cfg.brevoSenderEmail)
+        : Boolean(cfg.host && cfg.user && cfg.pass);
+      if (!transportReady) {
+        res.status(400).json({
+          error: cfg.useBrevo
+            ? 'BREVO_SENDER_EMAIL (or SMTP_USER / EMAIL_USER) is missing while BREVO_API_KEY is set.'
+            : 'Email transport is not configured. Configure BREVO_API_KEY + BREVO_SENDER_EMAIL or SMTP.',
+        });
+        return;
+      }
+    }
+
+    activeBroadcastLocks.add(payload.broadcastId);
+    try {
+      const histRef = adminDb.collection('broadcastHistory').doc(payload.broadcastId);
+      const existingHist = await histRef.get();
+      if (existingHist.exists) {
+        res.status(409).json({
+          error: `Broadcast ID "${payload.broadcastId}" has already been sent. Generate a new broadcast to publish again.`,
+        });
+        return;
+      }
+
+      if (payload.publishToWebsite) {
+        await adminDb
+          .collection('settings')
+          .doc('activeNotice')
+          .set({
+            broadcastId: payload.broadcastId,
+            title: payload.subject,
+            subHeading: payload.subHeading,
+            banglaMessage: payload.banglaMessage,
+            englishMessage: payload.englishMessage,
+            currentStatus: payload.currentStatus,
+            resumeTime: payload.resumeTime,
+            severity: payload.severity,
+            ctaText: payload.ctaText,
+            websiteUrl: payload.websiteUrl,
+            isActive: true,
+            updatedAt: FieldValue.serverTimestamp(),
+            updatedBy: req.adminSession!.email,
+          });
+      }
+
+      if (!payload.sendEmail) {
+        await histRef.set({
+          broadcastId: payload.broadcastId,
+          subject: payload.subject,
+          subHeading: payload.subHeading,
+          severity: payload.severity,
+          sendEmail: false,
+          publishToWebsite: true,
+          totalRecipients: 0,
+          submittedCount: 0,
+          failedCount: 0,
+          errorSummary: '',
+          status: 'website_only',
+          actorEmail: req.adminSession!.email,
+          createdAt: FieldValue.serverTimestamp(),
+          completedAt: FieldValue.serverTimestamp(),
+        });
+        appendServerLog(
+          store,
+          req.adminSession!.email,
+          'BROADCAST_WEBSITE_PUBLISHED',
+          `Published website notice "${payload.subject}" (${payload.broadcastId})`,
+        );
+        writeStore(store);
+        res.json({
+          ok: true,
+          broadcastId: payload.broadcastId,
+          status: 'website_only',
+          totalRecipients: 0,
+          submittedCount: 0,
+          failedCount: 0,
+          errorSummary: '',
+          websitePublished: true,
+        });
+        return;
+      }
+
+      const recipients = await collectEligibleBroadcastRecipients();
+      await histRef.set({
+        broadcastId: payload.broadcastId,
+        subject: payload.subject,
+        subHeading: payload.subHeading,
+        severity: payload.severity,
+        sendEmail: true,
+        publishToWebsite: payload.publishToWebsite,
+        totalRecipients: recipients.length,
+        submittedCount: 0,
+        failedCount: 0,
+        errorSummary: '',
+        status: 'sending',
+        actorEmail: req.adminSession!.email,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+
+      let submittedCount = 0;
+      let failedCount = 0;
+      const errorReasons = new Set<string>();
+      const BATCH_SIZE = 5;
+
+      for (let i = 0; i < recipients.length; i += BATCH_SIZE) {
+        const batch = recipients.slice(i, i + BATCH_SIZE);
+        const results = await Promise.allSettled(
+          batch.map(async (recipient) => {
+            const html = generateBroadcastEmailHtml({
+              customerName: recipient.name,
+              subject: payload.subject,
+              severity: payload.severity,
+              subHeading: payload.subHeading,
+              banglaMessage: payload.banglaMessage,
+              englishMessage: payload.englishMessage,
+              currentStatus: payload.currentStatus,
+              resumeTime: payload.resumeTime,
+              ctaText: payload.ctaText,
+              websiteUrl: payload.websiteUrl,
+            });
+            const text = generateBroadcastEmailText({
+              customerName: recipient.name,
+              subject: payload.subject,
+              severity: payload.severity,
+              subHeading: payload.subHeading,
+              banglaMessage: payload.banglaMessage,
+              englishMessage: payload.englishMessage,
+              currentStatus: payload.currentStatus,
+              resumeTime: payload.resumeTime,
+              ctaText: payload.ctaText,
+              websiteUrl: payload.websiteUrl,
+            });
+            await dispatchEmailTransport(cfg, {
+              senderName: 'Munaftopup',
+              toEmail: recipient.email,
+              subject: payload.subject,
+              text,
+              html,
+            });
+          }),
+        );
+
+        for (const r of results) {
+          if (r.status === 'fulfilled') {
+            submittedCount += 1;
+          } else {
+            failedCount += 1;
+            const rawErr = r.reason instanceof Error ? r.reason.message : String(r.reason);
+            if (errorReasons.size < 5) {
+              errorReasons.add(rawErr.slice(0, 160));
+            }
+          }
+        }
+
+        if (i + BATCH_SIZE < recipients.length) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+      }
+
+      const finalStatus =
+        recipients.length === 0
+          ? 'completed'
+          : failedCount === 0
+            ? 'completed'
+            : submittedCount > 0
+              ? 'partial'
+              : 'failed';
+      const errorSummary = Array.from(errorReasons).join(' | ').slice(0, 900);
+
+      await histRef.update({
+        submittedCount,
+        failedCount,
+        errorSummary,
+        status: finalStatus,
+        completedAt: FieldValue.serverTimestamp(),
+      });
+
+      appendServerLog(
+        store,
+        req.adminSession!.email,
+        'BROADCAST_EMAIL_PUBLISHED',
+        `Broadcast "${payload.subject}" (${payload.broadcastId}): ${submittedCount}/${recipients.length} sent, ${failedCount} failed via ${cfg.mailTransport.toUpperCase()}`,
+      );
+      writeStore(store);
+
+      res.json({
+        ok: true,
+        broadcastId: payload.broadcastId,
+        status: finalStatus,
+        totalRecipients: recipients.length,
+        submittedCount,
+        failedCount,
+        errorSummary,
+        websitePublished: payload.publishToWebsite,
+        transport: cfg.mailTransport,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('[Broadcast Publish Error]', msg);
+      res.status(500).json({error: `Broadcast publish failed: ${msg}`});
+    } finally {
+      activeBroadcastLocks.delete(payload.broadcastId);
+    }
+  });
+
+  app.post('/api/admin/broadcast/deactivate', requireAdmin(), async (req: AuthedRequest, res: Response) => {
+    if (!hasBroadcastPermission(req, res)) return;
+    if (!adminDb) {
+      res.status(503).json({error: 'Firebase Admin Firestore is not initialized'});
+      return;
+    }
+    try {
+      await adminDb
+        .collection('settings')
+        .doc('activeNotice')
+        .set(
+          {
+            isActive: false,
+            updatedAt: FieldValue.serverTimestamp(),
+            updatedBy: req.adminSession!.email,
+          },
+          {merge: true},
+        );
+      const store = readStore();
+      appendServerLog(
+        store,
+        req.adminSession!.email,
+        'WEBSITE_NOTICE_DEACTIVATED',
+        'Deactivated live website notice banner (settings/activeNotice)',
+      );
+      writeStore(store);
+      res.json({ok: true, isActive: false});
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({error: `Failed to deactivate website notice: ${msg}`});
+    }
+  });
+
   // Server Security & Auth Logs
   app.get('/api/admin/server-logs', requireAdmin(), (_req, res) => {
     const store = readStore();
@@ -5144,6 +5737,8 @@ async function startServer(): Promise<void> {
     next(err);
   });
 
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
@@ -5153,13 +5748,19 @@ async function startServer(): Promise<void> {
   } else {
     const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
-      server: {middlewareMode: true},
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: {
+          server: httpServer,
+        },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`StrikeVault server running on http://0.0.0.0:${PORT}`);
     const mailCfg = resolveSmtpConfig(readStore());
     if (mailCfg.useBrevo && mailCfg.enabled) {
