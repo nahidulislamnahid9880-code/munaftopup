@@ -5,6 +5,7 @@ import {DEFAULT_PROGRAM_CONFIG} from '../lib/pricing';
 import {DEFAULT_SITE_SHELL} from '../lib/seedData';
 import type {
   ActiveWebsiteNotice,
+  BannerItem,
   Category,
   Coupon,
   FlashSale,
@@ -14,8 +15,44 @@ import type {
   StoreProgramConfig,
 } from '../types';
 
+const BANNERS_CACHE_KEY = 'munaftopup_cached_banners';
+
+function readCachedBanners(): BannerItem[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(BANNERS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (b): b is BannerItem =>
+        Boolean(b) &&
+        typeof b === 'object' &&
+        typeof b.id === 'string' &&
+        typeof b.imageUrl === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedBanners(banners: BannerItem[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (banners.length > 0) {
+      window.localStorage.setItem(BANNERS_CACHE_KEY, JSON.stringify(banners));
+    } else {
+      window.localStorage.removeItem(BANNERS_CACHE_KEY);
+    }
+  } catch {
+    // ignore storage quota/privacy mode errors
+  }
+}
+
 interface StoreContextValue {
   siteSettings: SiteSettings;
+  cachedBanners: BannerItem[];
+  isLoadingBanners: boolean;
   activeNotice: ActiveWebsiteNotice | null;
   categories: Category[];
   products: Product[];
@@ -31,6 +68,8 @@ const StoreContext = createContext<StoreContextValue | null>(null);
 
 export function StoreProvider({children}: {children: React.ReactNode}) {
   const [siteSettings, setSiteSettings] = useState<SiteSettings>(DEFAULT_SITE_SHELL);
+  const [cachedBanners, setCachedBanners] = useState<BannerItem[]>(() => readCachedBanners());
+  const [isLoadingBanners, setIsLoadingBanners] = useState(true);
   const [activeNotice, setActiveNotice] = useState<ActiveWebsiteNotice | null>(null);
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
@@ -60,15 +99,24 @@ export function StoreProvider({children}: {children: React.ReactNode}) {
       doc(db, 'settings', 'site'),
       (snap) => {
         if (snap.exists()) {
-          setSiteSettings(snap.data() as SiteSettings);
+          const nextSettings = snap.data() as SiteSettings;
+          const nextBanners = Array.isArray(nextSettings.banners) ? nextSettings.banners : [];
+          setSiteSettings(nextSettings);
+          setCachedBanners(nextBanners);
+          writeCachedBanners(nextBanners);
           setCatalogInitialized(true);
         } else {
           setSiteSettings(DEFAULT_SITE_SHELL);
+          setCachedBanners([]);
+          writeCachedBanners([]);
           setCatalogInitialized(false);
         }
+        setIsLoadingBanners(false);
         setLoading(false);
       },
       (err) => {
+        setIsLoadingBanners(false);
+        setLoading(false);
         handleFirestoreError(err, OperationType.GET, 'settings/site');
       },
     );
@@ -169,6 +217,8 @@ export function StoreProvider({children}: {children: React.ReactNode}) {
     <StoreContext.Provider
       value={{
         siteSettings,
+        cachedBanners,
+        isLoadingBanners,
         activeNotice,
         categories,
         products,

@@ -108,6 +108,7 @@ export function OrdersManager() {
       'Product',
       'Package',
       'Player UID',
+      'Player Name',
       'Server ID',
       'Payment Method',
       'TrxID',
@@ -134,6 +135,7 @@ export function OrdersManager() {
         o.productName,
         o.packageName,
         o.playerUid,
+        o.playerName || o.playerIgn || '',
         o.serverId,
         o.paymentMethodName,
         o.trxId,
@@ -187,6 +189,7 @@ export function OrdersManager() {
           productName: params.order.productName,
           packageName: params.order.packageName,
           playerUid: params.order.playerUid,
+          playerName: params.order.playerName || params.order.playerIgn || undefined,
           serverId: params.order.serverId,
           totalAmount: params.order.totalAmount,
           paymentMethodName: params.order.paymentMethodName,
@@ -800,6 +803,11 @@ export function OrdersManager() {
                       <td className="px-4 py-3">
                         <p className="font-medium">{o.packageName}</p>
                         <p className="text-xs font-mono text-slate-500">UID: {o.playerUid}</p>
+                        {(o.playerName || o.playerIgn) && (
+                          <p className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                            IGN: {o.playerName || o.playerIgn}
+                          </p>
+                        )}
                       </td>
                       <td className="px-4 py-3">
                         <p className="text-xs font-semibold">
@@ -873,6 +881,11 @@ export function OrdersManager() {
               <div>
                 <span className="text-slate-500 block">Player UID</span>
                 <span className="font-mono font-bold text-sm">{selectedOrder.playerUid}</span>
+                {(selectedOrder.playerName || selectedOrder.playerIgn) && (
+                  <span className="block text-xs font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
+                    Name: {selectedOrder.playerName || selectedOrder.playerIgn}
+                  </span>
+                )}
                 {selectedOrder.serverId && (
                   <span className="block text-slate-500">Server: {selectedOrder.serverId}</span>
                 )}

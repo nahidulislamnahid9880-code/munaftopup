@@ -33,8 +33,17 @@ import {StoreLayout} from '../../components/store/StoreLayout';
 import type {Product} from '../../types';
 
 export function HomePage() {
-  const {siteSettings, categories, products, flashSales, programConfig, loading, catalogInitialized} =
-    useStore();
+  const {
+    siteSettings,
+    cachedBanners,
+    isLoadingBanners,
+    categories,
+    products,
+    flashSales,
+    programConfig,
+    loading,
+    catalogInitialized,
+  } = useStore();
   const {customerProfile} = useAuth();
   const {t} = useLanguage();
   const toast = useToast();
@@ -47,6 +56,9 @@ export function HomePage() {
   const telegramHref = resolveTelegramHref(siteSettings.contact);
 
   const activeBanners = useMemo(() => {
+    if (isLoadingBanners) {
+      return cachedBanners.filter((b) => b.active);
+    }
     const configured = (siteSettings.banners || []).filter((b) => b.active);
     if (configured.length > 0) return configured;
     return [
@@ -61,7 +73,13 @@ export function HomePage() {
         active: true,
       },
     ];
-  }, [siteSettings.banners, siteSettings.heroTitle, siteSettings.heroSubtitle]);
+  }, [
+    isLoadingBanners,
+    cachedBanners,
+    siteSettings.banners,
+    siteSettings.heroTitle,
+    siteSettings.heroSubtitle,
+  ]);
 
   const activeCategories = useMemo(
     () => [...categories].filter((c) => c.active).sort((a, b) => a.displayOrder - b.displayOrder),
@@ -170,7 +188,22 @@ export function HomePage() {
     <StoreLayout>
       <div className="max-w-[1248px] mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-6 sm:space-y-8">
         {/* Hero Banner */}
-        {currentBanner && (
+        {isLoadingBanners && activeBanners.length === 0 ? (
+          <section
+            aria-label="Loading banner"
+            className="relative rounded-2xl sm:rounded-3xl overflow-hidden border-2 border-slate-900/15 dark:border-slate-700/80 ring-1 ring-cyan-500/15 bg-slate-900 shadow-[0_20px_50px_rgba(15,23,42,0.16)] dark:shadow-[0_20px_50px_rgba(2,6,23,0.55)]">
+            <div className="w-full h-[225px] sm:h-[340px] md:h-[420px] lg:h-[480px] bg-gradient-to-r from-slate-900 via-slate-800 to-slate-900 animate-pulse flex flex-col justify-end sm:justify-center p-4 sm:p-8 lg:p-12">
+              <div className="max-w-xl space-y-2.5 sm:space-y-4">
+                <div className="h-6 sm:h-10 w-3/4 rounded-xl bg-slate-700/70" />
+                <div className="h-3.5 sm:h-4 w-5/6 rounded-lg bg-slate-700/50" />
+                <div className="h-3.5 sm:h-4 w-2/3 rounded-lg bg-slate-700/40" />
+                <div className="hidden sm:block pt-2">
+                  <div className="h-10 w-40 rounded-xl bg-cyan-500/25 border border-cyan-400/20" />
+                </div>
+              </div>
+            </div>
+          </section>
+        ) : currentBanner && (
           <section className="relative rounded-2xl sm:rounded-3xl overflow-hidden border-2 border-slate-900/15 dark:border-slate-700/80 ring-1 ring-cyan-500/25 bg-slate-950 shadow-[0_20px_50px_rgba(15,23,42,0.16)] dark:shadow-[0_20px_50px_rgba(2,6,23,0.55)]">
             <Link
               to={currentBanner.linkUrl?.startsWith('#') ? '/' : currentBanner.linkUrl || '/'}

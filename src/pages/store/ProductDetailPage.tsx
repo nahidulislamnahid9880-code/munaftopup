@@ -9,7 +9,6 @@ import {
   Flame,
   Info,
   Loader2,
-  ShieldAlert,
   ShieldCheck,
   Trash2,
   UserCheck,
@@ -26,6 +25,7 @@ import {
 } from '../../lib/pricing';
 import {ImageWithFallback} from '../../components/ImageWithFallback';
 import {PackageVisual} from '../../components/PackageTypeIcon';
+import {PlayerNameBox} from '../../components/store/PlayerNameBox';
 import {ReviewsSection} from '../../components/store/ReviewsSection';
 import {StoreLayout} from '../../components/store/StoreLayout';
 
@@ -118,8 +118,52 @@ export function ProductDetailPage() {
       setIgnMessage('');
       return;
     }
+
+    const formatErr = validatePlayerUidForProduct(product.name, cleanUid);
+    if (formatErr) {
+      setVerifiedIgn('');
+      setIgnRegion('');
+      setIgnStatus('invalid');
+      setIgnMessage(formatErr);
+      if (showToastOnError) toast.error(formatErr);
+      return;
+    }
+
+    const isFreeFireUidProduct = !/pubg|bgmi|mlbb|mobile legends/i.test(product.name);
     setIgnStatus('checking');
     try {
+      if (isFreeFireUidProduct) {
+        const res = await fetch(`/api/check-uid/${encodeURIComponent(cleanUid)}`);
+        const data = (await res.json().catch(() => ({}))) as {
+          success?: boolean;
+          unreachable?: boolean;
+          uid?: string;
+          username?: string;
+          message?: string;
+        };
+        if (data.success && data.username) {
+          setVerifiedIgn(data.username);
+          setIgnRegion('');
+          setIgnStatus('verified');
+          setIgnMessage(data.username);
+          return;
+        }
+        if (data.unreachable) {
+          setVerifiedIgn('');
+          setIgnRegion('');
+          setIgnStatus('fallback');
+          setIgnMessage(data.message || 'নাম লোড হয়নি, তবে সঠিক UID দিলে টপ-আপ হয়ে যাবে');
+          return;
+        }
+        const invalidMsg = data.message || 'সঠিক UID পাওয়া যায়নি, দয়া করে আবার চেক করুন';
+        setVerifiedIgn('');
+        setIgnRegion('');
+        setIgnStatus('invalid');
+        setIgnMessage(invalidMsg);
+        if (showToastOnError) toast.error(invalidMsg);
+        return;
+      }
+
       const qs = new URLSearchParams({
         uid: cleanUid,
         productName: product.name,
@@ -137,23 +181,26 @@ export function ProductDetailPage() {
         setVerifiedIgn('');
         setIgnRegion('');
         setIgnStatus('invalid');
-        setIgnMessage(data.message || 'Invalid Player UID format.');
-        if (showToastOnError) toast.error(data.message || 'Invalid Player UID format.');
+        setIgnMessage(data.message || 'সঠিক UID পাওয়া যায়নি, দয়া করে আবার চেক করুন');
+        if (showToastOnError) toast.error(data.message || 'সঠিক UID পাওয়া যায়নি, দয়া করে আবার চেক করুন');
         return;
       }
       if (data.verified && data.ign) {
         setVerifiedIgn(data.ign);
         setIgnRegion(data.region || '');
         setIgnStatus('verified');
-        setIgnMessage(data.message || `Player Name: ${data.ign}`);
+        setIgnMessage(data.ign);
       } else {
         setVerifiedIgn('');
         setIgnRegion('');
         setIgnStatus('fallback');
-        setIgnMessage(data.message || 'UID format looks valid.');
+        setIgnMessage('নাম লোড হয়নি, তবে সঠিক UID দিলে টপ-আপ হয়ে যাবে');
       }
     } catch {
-      setIgnStatus('idle');
+      setVerifiedIgn('');
+      setIgnRegion('');
+      setIgnStatus('fallback');
+      setIgnMessage('নাম লোড হয়নি, তবে সঠিক UID দিলে টপ-আপ হয়ে যাবে');
     }
   };
 
@@ -520,7 +567,7 @@ export function ProductDetailPage() {
                         </button>
                       )}
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                       <input
                         type="text"
                         inputMode={isNumericUidGame ? 'numeric' : 'text'}
@@ -528,49 +575,27 @@ export function ProductDetailPage() {
                         value={playerUid}
                         onChange={(e) => setPlayerUid(e.target.value)}
                         placeholder={t('product.enterUid')}
-                        className="flex-1 px-3.5 py-2.5 text-sm font-mono rounded-xl border-[1.5px] border-slate-300 dark:border-slate-700 hover:border-slate-400 bg-white dark:bg-slate-950 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-cyan-500/25 focus:border-cyan-500 transition-colors"
+                        className="flex-1 min-w-0 px-3.5 py-2.5 text-sm font-mono rounded-xl border-[1.5px] border-slate-300 dark:border-slate-700 hover:border-slate-400 bg-white dark:bg-slate-950 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-cyan-500/25 focus:border-cyan-500 transition-colors"
                       />
                       <button
                         type="button"
                         disabled={ignStatus === 'checking' || playerUid.trim().length < 4}
                         onClick={() => void runIgnLookup(playerUid, true)}
-                        className="px-3.5 py-2.5 rounded-xl bg-slate-900 dark:bg-cyan-600 hover:bg-slate-800 dark:hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-bold whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 transition-colors">
+                        className="px-3.5 py-2.5 rounded-xl bg-slate-900 dark:bg-cyan-600 hover:bg-slate-800 dark:hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-bold whitespace-nowrap cursor-pointer inline-flex items-center justify-center gap-1.5 transition-colors shrink-0">
                         {ignStatus === 'checking' ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
                         ) : (
                           <UserCheck className="w-3.5 h-3.5" />
                         )}
-                        <span>Check Name</span>
+                        <span>Check Name (নাম চেক করুন)</span>
                       </button>
                     </div>
-                    {ignStatus === 'checking' && (
-                      <p className="text-[11px] text-cyan-600 dark:text-cyan-400 mt-1.5 flex items-center gap-1.5 font-medium">
-                        <Loader2 className="w-3 h-3 animate-spin" /> Checking in-game player nickname...
-                      </p>
-                    )}
-                    {ignStatus === 'verified' && verifiedIgn && (
-                      <div className="mt-2 px-3 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 flex items-center justify-between gap-2 text-xs">
-                        <span className="inline-flex items-center gap-1.5 font-bold text-emerald-700 dark:text-emerald-300">
-                          <UserCheck className="w-4 h-4 shrink-0" />
-                          Player IGN: {verifiedIgn}
-                        </span>
-                        {ignRegion && (
-                          <span className="font-mono text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
-                            {ignRegion}
-                          </span>
-                        )}
-                      </div>
-                    )}
-                    {ignStatus === 'fallback' && ignMessage && (
-                      <p className="text-[11px] text-cyan-700 dark:text-cyan-400 mt-1.5 font-medium">
-                        {ignMessage}
-                      </p>
-                    )}
-                    {ignStatus === 'invalid' && ignMessage && (
-                      <p className="text-[11px] text-rose-600 dark:text-rose-400 mt-1.5 flex items-center gap-1 font-semibold">
-                        <ShieldAlert className="w-3.5 h-3.5 shrink-0" /> {ignMessage}
-                      </p>
-                    )}
+                    <PlayerNameBox
+                      status={ignStatus}
+                      playerName={verifiedIgn}
+                      region={ignRegion}
+                      message={ignMessage}
+                    />
                     {isNumericUidGame && (
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
                         {t('uid.numericHint')}
@@ -670,6 +695,14 @@ export function ProductDetailPage() {
                       </span>
                       <span className="font-mono font-semibold text-slate-900 dark:text-white">
                         {playerUid.trim() || t('product.notEntered')}
+                      </span>
+                    </div>
+                  )}
+                  {product.requiresUid && verifiedIgn && (
+                    <div className="flex justify-between gap-3">
+                      <span className="text-slate-500 dark:text-slate-400">In-Game Name</span>
+                      <span className="font-bold text-emerald-600 dark:text-emerald-400">
+                        {verifiedIgn}
                       </span>
                     </div>
                   )}

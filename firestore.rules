@@ -208,7 +208,7 @@ service cloud.firestore {
           'couponCode', 'couponDiscount', 'tierDiscount', 'flashSaleDiscount', 'appliedTier',
           'unitCost', 'netProfit', 'loyaltyPointsEarned',
           'fraudFlag', 'fraudScore', 'fraudReasons', 'distributorStatus', 'distributorRef',
-          'playerUid', 'serverId', 'paymentType',
+          'playerUid', 'playerName', 'playerIgn', 'serverId', 'paymentType',
           'paymentMethodId', 'paymentMethodName', 'senderNumber', 'trxId', 'trxKey',
           'screenshotUrl', 'voucherCode', 'walletRefunded', 'paymentStatus', 'orderStatus', 'adminNote', 'notificationMessage',
           'createdAt', 'updatedAt', 'completedAt'
@@ -241,6 +241,8 @@ service cloud.firestore {
         (!('distributorStatus' in data) || data.distributorStatus in ['none', 'dispatched', 'success', 'failed']) &&
         (!('distributorRef' in data) || (data.distributorRef is string && data.distributorRef.size() <= 128)) &&
         data.playerUid is string && data.playerUid.size() <= 80 &&
+        (!('playerName' in data) || (data.playerName is string && data.playerName.size() <= 80)) &&
+        (!('playerIgn' in data) || (data.playerIgn is string && data.playerIgn.size() <= 80)) &&
         data.serverId is string && data.serverId.size() <= 80 &&
         (!('paymentType' in data) || data.paymentType in ['manual', 'wallet']) &&
         isValidId(data.paymentMethodId) &&
@@ -324,7 +326,7 @@ service cloud.firestore {
     function isValidCustomer(data) {
       return data.keys().hasAll(['uid', 'displayName', 'email', 'photoURL', 'phone', 'suspended', 'suspendedReason', 'createdAt', 'updatedAt']) &&
         data.keys().hasOnly([
-          'uid', 'displayName', 'email', 'photoURL', 'phone', 'walletBalance',
+          'uid', 'displayName', 'email', 'photoURL', 'phone', 'supportPin', 'walletBalance',
           'suspended', 'suspendedReason',
           'tier', 'tierLocked', 'loyaltyPoints', 'referralCode', 'referredBy',
           'referralRewarded', 'totalSpent', 'savedUids',
@@ -335,6 +337,7 @@ service cloud.firestore {
         data.email is string && data.email.size() <= 160 &&
         data.photoURL is string && data.photoURL.size() <= 1000 &&
         data.phone is string && data.phone.size() <= 30 &&
+        (!('supportPin' in data) || (data.supportPin is string && data.supportPin.matches('^[0-9]{6}$'))) &&
         (!('walletBalance' in data) || (data.walletBalance is number && data.walletBalance >= 0 && data.walletBalance <= 10000000)) &&
         data.suspended is bool &&
         data.suspendedReason is string && data.suspendedReason.size() <= 300 &&
@@ -698,10 +701,12 @@ service cloud.firestore {
         (!('loyaltyPoints' in incoming()) || incoming().loyaltyPoints == 0) &&
         (!('referralRewarded' in incoming()) || incoming().referralRewarded == false) &&
         (!('totalSpent' in incoming()) || incoming().totalSpent == 0) &&
+        !('supportPin' in incoming()) &&
         incoming().createdAt == request.time;
       allow update: if isValidId(uid) && isSignedIn() && isValidCustomer(incoming()) &&
         incoming().uid == existing().uid &&
-        incoming().createdAt == existing().createdAt && (
+        incoming().createdAt == existing().createdAt &&
+        (!('supportPin' in incoming()) ? !('supportPin' in existing()) : ('supportPin' in existing() && incoming().supportPin == existing().supportPin)) && (
           (request.auth.uid == uid &&
            incoming().suspended == existing().suspended &&
            incoming().suspendedReason == existing().suspendedReason &&
@@ -952,6 +957,24 @@ service cloud.firestore {
     match /broadcastHistory/{broadcastId} {
       allow get: if isValidId(broadcastId) && isStaff();
       allow list: if isStaff();
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Unverified Payment Claims (Server-managed; owner or staff readable, never client-mutable)
+    match /unverifiedPayments/{claimId} {
+      allow get: if isValidId(claimId) && isSignedIn() && (existing().customerUid == request.auth.uid || isStaff());
+      allow list: if isSignedIn() && (resource.data.customerUid == request.auth.uid || isStaff());
+      allow create: if false;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // Wallet Transaction Ledger (Immutable server-managed ledger; owner or staff readable)
+    match /walletTransactions/{txId} {
+      allow get: if isValidId(txId) && isSignedIn() && (existing().customerUid == request.auth.uid || isStaff());
+      allow list: if isSignedIn() && (resource.data.customerUid == request.auth.uid || isStaff());
       allow create: if false;
       allow update: if false;
       allow delete: if false;

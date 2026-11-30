@@ -27,6 +27,7 @@ interface NavItem {
   to: string;
   icon: React.ComponentType<{className?: string}>;
   perm?: keyof StaffPermissions;
+  anyPerm?: Array<keyof StaffPermissions>;
 }
 
 const NAV_ITEMS: NavItem[] = [
@@ -36,7 +37,7 @@ const NAV_ITEMS: NavItem[] = [
   {label: 'Promos & Vault', to: '/admin/promotions', icon: Tag, perm: 'products'},
   {label: 'Payments & TrxID', to: '/admin/payments', icon: CreditCard, perm: 'payments'},
   {label: 'Customization', to: '/admin/customization', icon: Palette, perm: 'customization'},
-  {label: 'Customers & Tickets', to: '/admin/customers', icon: Users, perm: 'customers'},
+  {label: 'Customers & Trx', to: '/admin/customers', icon: Users, anyPerm: ['customers', 'payments']},
   {label: 'Admin Settings', to: '/admin/settings', icon: Settings, perm: 'settings'},
 ];
 
@@ -57,8 +58,12 @@ export function AdminLayout({
   }
 
   const visibleNav = NAV_ITEMS.filter((item) => {
+    if (adminUser.role === 'super_admin') return true;
+    if (item.anyPerm && item.anyPerm.length > 0) {
+      return item.anyPerm.some((p) => adminUser.permissions[p]);
+    }
     if (!item.perm) return true;
-    return adminUser.role === 'super_admin' || adminUser.permissions[item.perm];
+    return adminUser.permissions[item.perm];
   });
 
   const needsGoogleLink =

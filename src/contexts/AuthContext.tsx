@@ -259,6 +259,7 @@ export function AuthProvider({children}: {children: React.ReactNode}) {
             email: raw.email || firebaseUser.email || '',
             photoURL: raw.photoURL || firebaseUser.photoURL || '',
             phone: raw.phone || '',
+            supportPin: typeof raw.supportPin === 'string' ? raw.supportPin : '',
             walletBalance: typeof raw.walletBalance === 'number' ? raw.walletBalance : 0,
             suspended: Boolean(raw.suspended),
             suspendedReason: raw.suspendedReason || '',

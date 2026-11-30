@@ -235,6 +235,69 @@ function randomDigits(len: number): string {
   return out;
 }
 
+export async function generateUniqueSupportPin(
+  adminDb: Firestore,
+  takenPins?: Set<string>,
+): Promise<string> {
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const candidate = String(crypto.randomInt(100000, 1000000));
+    if (takenPins) {
+      if (!takenPins.has(candidate)) {
+        takenPins.add(candidate);
+        return candidate;
+      }
+      continue;
+    }
+    const existing = await adminDb
+      .collection('customers')
+      .where('supportPin', '==', candidate)
+      .limit(1)
+      .get();
+    if (existing.empty) {
+      return candidate;
+    }
+  }
+  return String(crypto.randomInt(100000, 1000000));
+}
+
+export function buildWalletTransactionDoc(params: {
+  id: string;
+  customerUid: string;
+  customerEmail?: string;
+  supportPin?: string;
+  type: 'credit' | 'debit';
+  source:
+    | 'admin_adjustment'
+    | 'wallet_topup'
+    | 'order_payment'
+    | 'order_refund'
+    | 'loyalty_redeem'
+    | 'referral_bonus';
+  amount: number;
+  balanceBefore: number;
+  balanceAfter: number;
+  reason: string;
+  referenceId?: string;
+  actorEmail?: string;
+  createdAt: unknown;
+}) {
+  return {
+    id: params.id,
+    customerUid: params.customerUid,
+    customerEmail: String(params.customerEmail || '').slice(0, 160),
+    supportPin: String(params.supportPin || '').slice(0, 12),
+    type: params.type,
+    source: params.source,
+    amount: Number(params.amount || 0),
+    balanceBefore: Number(params.balanceBefore || 0),
+    balanceAfter: Number(params.balanceAfter || 0),
+    reason: String(params.reason || '').slice(0, 500),
+    referenceId: String(params.referenceId || '').slice(0, 128),
+    actorEmail: String(params.actorEmail || '').slice(0, 160),
+    createdAt: params.createdAt,
+  };
+}
+
 export function generateUniPinRedeemCode(prefix = 'BDMB-Q-S'): string {
   const cleanPrefix =
     (prefix || 'BDMB-Q-S')
@@ -726,7 +789,8 @@ export async function settleOrderCompletionEffects(
       let referralBonusAwarded = 0;
       if (referrerRef && referrerSnap?.exists && cfg.referralBonusAmount > 0) {
         const refData = referrerSnap.data() as Record<string, unknown>;
-        const nextRefWallet = Number((Number(refData.walletBalance || 0) + cfg.referralBonusAmount).toFixed(2));
+        const prevRefWallet = Number(refData.walletBalance || 0);
+        const nextRefWallet = Number((prevRefWallet + cfg.referralBonusAmount).toFixed(2));
         tx.update(referrerRef, {
           walletBalance: nextRefWallet,
           updatedAt: now,
@@ -747,6 +811,26 @@ export async function settleOrderCompletionEffects(
           note: `Referral bonus credited for 1st completed order ${String(order.orderNumber || orderId)}`,
           createdAt: now,
         });
+
+        const wtxId = `wtx_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        tx.set(
+          deps.adminDb!.collection('walletTransactions').doc(wtxId),
+          buildWalletTransactionDoc({
+            id: wtxId,
+            customerUid: referrerUid,
+            customerEmail: String(refData.email || ''),
+            supportPin: String(refData.supportPin || ''),
+            type: 'credit',
+            source: 'referral_bonus',
+            amount: cfg.referralBonusAmount,
+            balanceBefore: prevRefWallet,
+            balanceAfter: nextRefWallet,
+            reason: `Referral bonus from order ${String(order.orderNumber || orderId)}`,
+            referenceId: String(order.orderNumber || orderId),
+            actorEmail: 'system',
+            createdAt: now,
+          }),
+        );
       }
 
       tx.update(custRef, custUpdate);
@@ -867,7 +951,7 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
     res.json({ok: true});
   });
 
-  // Ensure customer referralCode + defaults exist
+  // Ensure customer referralCode + unique 6-digit supportPin + defaults exist
   app.post('/api/customer/ensure-rewards-profile', deps.requireSignedInFirebase, async (req: any, res: Response) => {
     const uid = String(req.firebaseAuthUid || '').trim();
     if (!uid || !deps.adminDb) {
@@ -884,6 +968,9 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
       const data = snap.data() as Record<string, unknown>;
       const patch: Record<string, unknown> = {};
       if (!data.referralCode) patch.referralCode = generateReferralCode(uid);
+      if (typeof data.supportPin !== 'string' || !/^\d{6}$/.test(data.supportPin)) {
+        patch.supportPin = await generateUniqueSupportPin(deps.adminDb);
+      }
       if (!data.tier) patch.tier = 'regular';
       if (typeof data.loyaltyPoints !== 'number') patch.loyaltyPoints = 0;
       if (typeof data.totalSpent !== 'number') patch.totalSpent = 0;
@@ -891,9 +978,1024 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
         patch.updatedAt = FieldValue.serverTimestamp();
         await custRef.update(patch);
       }
-      res.json({ok: true, referralCode: String(patch.referralCode || data.referralCode || '')});
+      res.json({
+        ok: true,
+        referralCode: String(patch.referralCode || data.referralCode || ''),
+        supportPin: String(patch.supportPin || data.supportPin || ''),
+      });
     } catch (err) {
       res.status(500).json({error: err instanceof Error ? err.message : 'Failed to initialize rewards profile'});
+    }
+  });
+
+  // Admin: Backfill missing 6-digit Support PINs for existing customers
+  app.post('/api/admin/customers/backfill-pins', deps.requireAdmin(), async (req: any, res: Response) => {
+    const session = req.adminSession;
+    if (
+      !session ||
+      (session.role !== 'super_admin' && !session.permissions?.customers && !session.permissions?.payments)
+    ) {
+      res.status(403).json({error: 'Missing permission to manage customers'});
+      return;
+    }
+    if (!deps.adminDb) {
+      res.status(503).json({error: 'Database unavailable'});
+      return;
+    }
+    try {
+      const snap = await deps.adminDb.collection('customers').get();
+      const takenPins = new Set<string>();
+      const missingDocs: FirebaseFirestore.DocumentReference[] = [];
+      for (const d of snap.docs) {
+        const pin = String(d.data()?.supportPin || '').trim();
+        if (/^\d{6}$/.test(pin) && !takenPins.has(pin)) {
+          takenPins.add(pin);
+        } else {
+          missingDocs.push(d.ref);
+        }
+      }
+
+      if (missingDocs.length === 0) {
+        res.json({ok: true, updatedCount: 0});
+        return;
+      }
+
+      const now = FieldValue.serverTimestamp();
+      let updatedCount = 0;
+      for (let i = 0; i < missingDocs.length; i += 400) {
+        const chunk = missingDocs.slice(i, i + 400);
+        const batch = deps.adminDb.batch();
+        for (const ref of chunk) {
+          const pin = await generateUniqueSupportPin(deps.adminDb, takenPins);
+          batch.update(ref, {supportPin: pin, updatedAt: now});
+          updatedCount += 1;
+        }
+        await batch.commit();
+      }
+      res.json({ok: true, updatedCount});
+    } catch (err) {
+      res.status(500).json({error: err instanceof Error ? err.message : 'Failed to backfill support PINs'});
+    }
+  });
+
+  // Admin: Atomic Wallet Balance Adjustment (+Credit / -Debit)
+  app.post('/api/admin/customers/:uid/wallet-adjust', deps.requireAdmin(), async (req: any, res: Response) => {
+    const session = req.adminSession;
+    if (
+      !session ||
+      (session.role !== 'super_admin' && !session.permissions?.customers && !session.permissions?.payments)
+    ) {
+      res.status(403).json({error: 'Missing permission to adjust customer wallets'});
+      return;
+    }
+    if (!deps.adminDb) {
+      res.status(503).json({error: 'Database unavailable'});
+      return;
+    }
+
+    const targetUid = String(req.params.uid || '').trim();
+    const adjType = req.body?.type === 'debit' ? 'debit' : req.body?.type === 'credit' ? 'credit' : '';
+    const amount = Number(req.body?.amount || 0);
+    const reason = String(req.body?.reason || '').trim().slice(0, 400);
+
+    if (!targetUid) {
+      res.status(400).json({error: 'Customer UID is required'});
+      return;
+    }
+    if (!adjType) {
+      res.status(400).json({error: 'Adjustment type must be credit or debit'});
+      return;
+    }
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 500000) {
+      res.status(400).json({error: 'Amount must be between ৳0.01 and ৳500,000'});
+      return;
+    }
+    if (reason.length < 2) {
+      res.status(400).json({error: 'Please provide an admin reason for this wallet adjustment'});
+      return;
+    }
+
+    const cleanAmount = Number(amount.toFixed(2));
+    try {
+      const outcome = await deps.adminDb.runTransaction(async (tx) => {
+        const custRef = deps.adminDb!.collection('customers').doc(targetUid);
+        const custSnap = await tx.get(custRef);
+        if (!custSnap.exists) {
+          throw new Error('CUSTOMER_NOT_FOUND');
+        }
+        const cust = custSnap.data() as Record<string, unknown>;
+        const balanceBefore = Number(cust.walletBalance || 0);
+        if (adjType === 'debit' && balanceBefore < cleanAmount) {
+          throw new Error(`INSUFFICIENT_BALANCE::${balanceBefore}`);
+        }
+        const balanceAfter =
+          adjType === 'credit'
+            ? Number((balanceBefore + cleanAmount).toFixed(2))
+            : Number((balanceBefore - cleanAmount).toFixed(2));
+        const now = FieldValue.serverTimestamp();
+        const wtxId = `wtx_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const notifId = `notif_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const logId = `log_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+
+        tx.update(custRef, {
+          walletBalance: balanceAfter,
+          updatedAt: now,
+        });
+
+        tx.set(
+          deps.adminDb!.collection('walletTransactions').doc(wtxId),
+          buildWalletTransactionDoc({
+            id: wtxId,
+            customerUid: targetUid,
+            customerEmail: String(cust.email || ''),
+            supportPin: String(cust.supportPin || ''),
+            type: adjType,
+            source: 'admin_adjustment',
+            amount: cleanAmount,
+            balanceBefore,
+            balanceAfter,
+            reason,
+            referenceId: wtxId,
+            actorEmail: String(session.email || 'admin'),
+            createdAt: now,
+          }),
+        );
+
+        tx.set(deps.adminDb!.collection('notifications').doc(notifId), {
+          id: notifId,
+          customerUid: targetUid,
+          orderId: wtxId,
+          orderNumber: wtxId,
+          title:
+            adjType === 'credit'
+              ? `Wallet Credited — +৳${cleanAmount}`
+              : `Wallet Debited — -৳${cleanAmount}`,
+          message:
+            adjType === 'credit'
+              ? `৳${cleanAmount} added to your wallet by Admin. Reason: ${reason}. New balance: ৳${balanceAfter}.`
+              : `৳${cleanAmount} deducted from your wallet by Admin. Reason: ${reason}. Remaining balance: ৳${balanceAfter}.`,
+          read: false,
+          createdAt: now,
+        });
+
+        tx.set(deps.adminDb!.collection('auditLogs').doc(logId), {
+          id: logId,
+          actorEmail: String(session.email || 'admin'),
+          actorRole: String(session.role || 'staff'),
+          action: adjType === 'credit' ? 'ADMIN_WALLET_CREDIT' : 'ADMIN_WALLET_DEBIT',
+          targetType: 'customer',
+          targetId: targetUid,
+          details: `${String(cust.email || targetUid)} (${adjType === 'credit' ? '+' : '-'}৳${cleanAmount}) · ${balanceBefore} -> ${balanceAfter} · ${reason}`,
+          createdAt: now,
+        });
+
+        return {
+          walletTransactionId: wtxId,
+          balanceBefore,
+          balanceAfter,
+          customerName: String(cust.displayName || 'Customer'),
+          customerEmail: String(cust.email || ''),
+        };
+      });
+
+      if (outcome.customerEmail) {
+        void deps.sendCustomerGenericEmail({
+          toEmail: outcome.customerEmail,
+          customerName: outcome.customerName,
+          subject:
+            adjType === 'credit'
+              ? `Wallet Credited (+৳${cleanAmount})`
+              : `Wallet Adjusted (-৳${cleanAmount})`,
+          headline:
+            adjType === 'credit'
+              ? 'Your Wallet Balance Has Been Credited'
+              : 'Your Wallet Balance Was Updated',
+          message: reason,
+          rows: [
+            {label: 'Adjustment Type', value: adjType === 'credit' ? 'Credit (+)' : 'Debit (-)'},
+            {label: 'Amount', value: `৳${cleanAmount}`},
+            {label: 'Previous Balance', value: `৳${outcome.balanceBefore}`},
+            {label: 'New Balance', value: `৳${outcome.balanceAfter}`},
+            {label: 'Admin Note', value: reason},
+          ],
+        });
+      }
+
+      res.json({ok: true, ...outcome});
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to adjust wallet balance';
+      if (msg === 'CUSTOMER_NOT_FOUND') {
+        res.status(404).json({error: 'Customer profile not found'});
+        return;
+      }
+      if (msg.startsWith('INSUFFICIENT_BALANCE::')) {
+        const curBal = msg.split('::')[1] || '0';
+        res.status(400).json({
+          error: `Cannot deduct ৳${cleanAmount}: customer only has ৳${curBal} in wallet.`,
+        });
+        return;
+      }
+      res.status(500).json({error: msg});
+    }
+  });
+
+  // Admin: Verify & Approve OR Reject an Unverified Order Payment Claim
+  app.post('/api/admin/unverified-payments/:id/decide', deps.requireAdmin(), async (req: any, res: Response) => {
+    const session = req.adminSession;
+    if (
+      !session ||
+      (session.role !== 'super_admin' && !session.permissions?.customers && !session.permissions?.payments)
+    ) {
+      res.status(403).json({error: 'Missing permission to review payment claims'});
+      return;
+    }
+    if (!deps.adminDb) {
+      res.status(503).json({error: 'Database unavailable'});
+      return;
+    }
+
+    const claimId = String(req.params.id || '').trim();
+    const decision = req.body?.decision === 'approved' ? 'approved' : req.body?.decision === 'rejected' ? 'rejected' : '';
+    const adminNote = String(req.body?.adminNote || '').trim().slice(0, 400);
+    if (!claimId || !decision) {
+      res.status(400).json({error: 'Claim ID and valid decision (approved or rejected) are required'});
+      return;
+    }
+
+    const actorEmail = String(session.email || 'admin');
+    const actorRole = String(session.role || 'staff');
+
+    try {
+      const claimRef = deps.adminDb.collection('unverifiedPayments').doc(claimId);
+      const preClaimSnap = await claimRef.get();
+      if (!preClaimSnap.exists) {
+        res.status(404).json({error: 'Payment claim not found'});
+        return;
+      }
+      const preClaim = preClaimSnap.data() as Record<string, unknown>;
+      if (preClaim.status !== 'pending') {
+        res.status(409).json({error: `This claim has already been ${String(preClaim.status)}.`});
+        return;
+      }
+
+      if (decision === 'rejected') {
+        const rejectOutcome = await deps.adminDb.runTransaction(async (tx) => {
+          const freshSnap = await tx.get(claimRef);
+          if (!freshSnap.exists) throw new Error('CLAIM_NOT_FOUND');
+          const c = freshSnap.data() as Record<string, unknown>;
+          if (c.status !== 'pending') throw new Error(`ALREADY_${String(c.status).toUpperCase()}`);
+
+          const trxKey = String(c.trxKey || '').trim();
+          const trxRef = trxKey ? deps.adminDb!.collection('trxRegistry').doc(trxKey) : null;
+          const trxSnap = trxRef ? await tx.get(trxRef) : null;
+
+          const now = FieldValue.serverTimestamp();
+          const note = adminNote || 'Transaction ID could not be verified by administrator.';
+
+          tx.update(claimRef, {
+            status: 'rejected',
+            adminNote: note,
+            reviewedBy: actorEmail,
+            reviewedAt: now,
+            updatedAt: now,
+          });
+
+          if (trxRef && trxSnap?.exists && trxSnap.data()?.status === 'pending' && trxSnap.data()?.orderId === claimId) {
+            tx.update(trxRef, {status: 'rejected'});
+          }
+
+          const histId = `ph_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+          tx.set(deps.adminDb!.collection('paymentHistory').doc(histId), {
+            id: histId,
+            orderId: claimId,
+            orderNumber: claimId,
+            trxId: String(c.trxId || ''),
+            paymentMethodName: String(c.paymentMethodName || 'Mobile Banking').slice(0, 60),
+            senderNumber: String(c.senderNumber || 'N/A').slice(0, 40),
+            amount: Number(c.totalAmount || 0),
+            action: 'rejected',
+            note,
+            adminEmail: actorEmail,
+            createdAt: now,
+          });
+
+          const customerUid = String(c.customerUid || '').trim();
+          if (customerUid) {
+            const notifId = `notif_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+            tx.set(deps.adminDb!.collection('notifications').doc(notifId), {
+              id: notifId,
+              customerUid,
+              orderId: claimId,
+              orderNumber: claimId,
+              title: `Payment Claim Rejected — ${String(c.trxId || claimId)}`,
+              message: `Your payment claim (${String(c.trxId || '')}) was rejected. Reason: ${note}`,
+              read: false,
+              createdAt: now,
+            });
+          }
+
+          const logId = `log_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+          tx.set(deps.adminDb!.collection('auditLogs').doc(logId), {
+            id: logId,
+            actorEmail,
+            actorRole,
+            action: 'UNVERIFIED_CLAIM_REJECTED',
+            targetType: 'unverifiedPayment',
+            targetId: claimId,
+            details: `Claim ${claimId} (TrxID: ${String(c.trxId || '')}, ৳${Number(c.totalAmount || 0)}) rejected: ${note}`,
+            createdAt: now,
+          });
+
+          return {
+            customerEmail: String(c.customerEmail || ''),
+            customerName: String(c.customerName || 'Customer'),
+            trxId: String(c.trxId || ''),
+            amount: Number(c.totalAmount || 0),
+            note,
+          };
+        });
+
+        if (rejectOutcome.customerEmail) {
+          void deps.sendCustomerGenericEmail({
+            toEmail: rejectOutcome.customerEmail,
+            customerName: rejectOutcome.customerName,
+            subject: `Payment Claim Rejected — ${rejectOutcome.trxId || claimId}`,
+            headline: 'Unable to Verify Submitted Payment',
+            message: rejectOutcome.note,
+            rows: [
+              {label: 'Claim ID', value: claimId},
+              {label: 'TrxID', value: rejectOutcome.trxId},
+              {label: 'Amount', value: `৳${rejectOutcome.amount}`},
+              {label: 'Reason', value: rejectOutcome.note},
+            ],
+          });
+        }
+
+        res.json({ok: true, status: 'rejected'});
+        return;
+      }
+
+      // Approved branch: verify duplicate TrxID protection, create verified order & deliver
+      const productId = String(preClaim.productId || '').trim();
+      const packageId = String(preClaim.packageId || '').trim();
+      const packageName = String(preClaim.packageName || '').trim();
+      const rawTrxId = String(preClaim.trxId || '').trim().toUpperCase();
+
+      const [pinLookup, prodSnap, smsCandidateRef] = await Promise.all([
+        findUnusedVoucherPinRef(deps.adminDb, productId, packageId, packageName),
+        productId ? deps.adminDb.collection('products').doc(productId).get() : Promise.resolve(null),
+        rawTrxId ? resolveSmsPaymentRef(deps.adminDb, rawTrxId) : Promise.resolve(null),
+      ]);
+
+      const candidatePinRef = pinLookup.pinRef;
+      const remainingStockAfterClaim = pinLookup.remainingAfter;
+      const productDoc = prodSnap?.exists ? (prodSnap.data() as Record<string, unknown>) : null;
+      const autoGenFallback =
+        !candidatePinRef &&
+        isVoucherOrUniPinOrder(preClaim.productName, preClaim.packageName, productDoc) &&
+        isAutoGenerateVoucherEnabled(deps, productDoc)
+          ? generateUniPinRedeemCode()
+          : '';
+
+      const approveOutcome = await deps.adminDb.runTransaction(async (tx) => {
+        const freshClaimSnap = await tx.get(claimRef);
+        if (!freshClaimSnap.exists) throw new Error('CLAIM_NOT_FOUND');
+        const c = freshClaimSnap.data() as Record<string, unknown>;
+        if (c.status !== 'pending') throw new Error(`ALREADY_${String(c.status).toUpperCase()}`);
+
+        const trxKey = String(c.trxKey || `${String(c.paymentMethodId || 'manual')}_${rawTrxId}`).replace(
+          /[^a-zA-Z0-9_-]/g,
+          '_',
+        );
+        const trxRef = trxKey ? deps.adminDb!.collection('trxRegistry').doc(trxKey) : null;
+        const customerUid = String(c.customerUid || '').trim();
+        const custRef = customerUid ? deps.adminDb!.collection('customers').doc(customerUid) : null;
+
+        const [trxSnap, smsSnap, pinSnap, custSnap] = await Promise.all([
+          trxRef ? tx.get(trxRef) : Promise.resolve(null),
+          smsCandidateRef ? tx.get(smsCandidateRef) : Promise.resolve(null),
+          candidatePinRef ? tx.get(candidatePinRef) : Promise.resolve(null),
+          custRef ? tx.get(custRef) : Promise.resolve(null),
+        ]);
+
+        if (trxSnap?.exists) {
+          const td = trxSnap.data() as {status?: string; orderId?: string};
+          if (td.status === 'verified' && td.orderId !== claimId) {
+            throw new Error('DUPLICATE_TRX_ID');
+          }
+        }
+        if (smsSnap?.exists) {
+          const sd = smsSnap.data() as {used?: boolean; usedOrderId?: string};
+          if (sd.used === true && sd.usedOrderId !== claimId) {
+            throw new Error('DUPLICATE_TRX_ID');
+          }
+        }
+
+        let claimedVoucherCode = '';
+        let voucherSource: 'vault' | 'auto_generated' | '' = '';
+        if (pinSnap?.exists && pinSnap.data()?.status === 'unused') {
+          claimedVoucherCode = String(pinSnap.data()?.code || '').trim();
+          if (claimedVoucherCode) voucherSource = 'vault';
+        } else if (autoGenFallback) {
+          claimedVoucherCode = autoGenFallback;
+          voucherSource = 'auto_generated';
+        }
+
+        const orderStatus: 'processing' | 'completed' = claimedVoucherCode ? 'completed' : 'processing';
+        const orderId = `ord_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const orderNumber = String(c.orderNumber || '').trim() || generateOrderNumber();
+        const now = FieldValue.serverTimestamp();
+        const notificationMessage = claimedVoucherCode
+          ? `Payment verified by admin & voucher code delivered (${claimedVoucherCode}).`
+          : 'Payment verified by admin. Processing top-up.';
+
+        const custData = custSnap?.exists ? (custSnap.data() as Record<string, unknown>) : {};
+        const totalAmount = Number(c.totalAmount || 0);
+        const unitPrice = Number(c.unitPrice || totalAmount);
+        const customerName = String(c.customerName || custData.displayName || 'Customer').slice(0, 100);
+        const customerEmail = String(c.customerEmail || custData.email || '').slice(0, 160);
+        const customerPhone = String(c.customerPhone || custData.phone || 'Not Required').slice(0, 30);
+        const playerUid = String(c.playerUid || 'N/A');
+        const playerName = String(c.playerName || c.playerIgn || '').slice(0, 80);
+        const cleanPlayerName = playerName.trim().length > 0 ? playerName : '';
+        const serverId = String(c.serverId || 'N/A');
+        const paymentMethodId = String(c.paymentMethodId || 'manual');
+        const paymentMethodName = String(c.paymentMethodName || 'Mobile Banking');
+        const senderNumber = String(c.senderNumber || customerPhone || 'N/A');
+
+        const orderDoc: Record<string, unknown> = {
+          id: orderId,
+          orderNumber,
+          customerUid,
+          customerName,
+          customerEmail,
+          customerPhone,
+          productId,
+          productName: String(c.productName || 'Top-up'),
+          productImage: String(c.productImage || ''),
+          packageId,
+          packageName: String(c.packageName || 'Package'),
+          quantityLabel: String(c.quantityLabel || ''),
+          unitPrice,
+          totalAmount,
+          ...(c.couponCode ? {couponCode: String(c.couponCode)} : {}),
+          ...(Number(c.flashSaleDiscount || 0) > 0 ? {flashSaleDiscount: Number(c.flashSaleDiscount)} : {}),
+          ...(Number(c.tierDiscount || 0) > 0 ? {tierDiscount: Number(c.tierDiscount)} : {}),
+          ...(c.appliedTier ? {appliedTier: c.appliedTier} : {}),
+          loyaltyPointsEarned: 0,
+          fraudFlag: false,
+          fraudScore: 0,
+          distributorStatus: 'none',
+          playerUid,
+          ...(cleanPlayerName ? {playerName: cleanPlayerName, playerIgn: cleanPlayerName} : {}),
+          serverId,
+          paymentType: 'manual',
+          paymentMethodId,
+          paymentMethodName,
+          senderNumber,
+          trxId: rawTrxId,
+          trxKey,
+          screenshotUrl: String(c.screenshotUrl || ''),
+          voucherCode: claimedVoucherCode,
+          walletRefunded: false,
+          paymentStatus: 'verified',
+          orderStatus,
+          adminNote:
+            adminNote ||
+            (voucherSource === 'vault'
+              ? `Approved claim ${claimId} by ${actorEmail} & delivered PIN from Vault.`
+              : voucherSource === 'auto_generated'
+                ? `Approved claim ${claimId} by ${actorEmail} & auto-generated UniPin code.`
+                : `Approved claim ${claimId} by ${actorEmail}.`),
+          notificationMessage,
+          createdAt: now,
+          updatedAt: now,
+          ...(orderStatus === 'completed' ? {completedAt: now} : {}),
+        };
+
+        tx.set(deps.adminDb!.collection('orders').doc(orderId), orderDoc);
+        tx.set(deps.adminDb!.collection('orderTracking').doc(orderNumber), {
+          orderNumber,
+          productName: String(c.productName || 'Top-up'),
+          packageName: String(c.packageName || 'Package'),
+          playerUidMasked: maskPlayerUid(playerUid),
+          paymentStatus: 'verified',
+          orderStatus,
+          notificationMessage,
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        tx.update(claimRef, {
+          status: 'approved',
+          approvedOrderId: orderId,
+          approvedOrderNumber: orderNumber,
+          adminNote: adminNote || `Verified and converted to order ${orderNumber}`,
+          reviewedBy: actorEmail,
+          reviewedAt: now,
+          updatedAt: now,
+        });
+
+        if (trxRef) {
+          tx.set(
+            trxRef,
+            {
+              trxKey,
+              trxId: rawTrxId,
+              orderId,
+              customerUid,
+              paymentMethodId,
+              amount: totalAmount,
+              status: 'verified',
+              createdAt: trxSnap?.exists ? trxSnap.data()?.createdAt || now : now,
+            },
+            {merge: true},
+          );
+        }
+
+        if (smsCandidateRef && smsSnap?.exists) {
+          tx.update(smsCandidateRef, {
+            used: true,
+            usedAt: now,
+            usedOrderId: orderId,
+            usedOrderNumber: orderNumber,
+          });
+        }
+
+        if (voucherSource === 'vault' && claimedVoucherCode && candidatePinRef) {
+          tx.update(candidatePinRef, {
+            status: 'claimed',
+            claimedOrderId: orderId,
+            claimedOrderNumber: orderNumber,
+            claimedAt: now,
+          });
+        }
+
+        const histId = `ph_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        tx.set(deps.adminDb!.collection('paymentHistory').doc(histId), {
+          id: histId,
+          orderId,
+          orderNumber,
+          trxId: rawTrxId,
+          paymentMethodName: paymentMethodName.slice(0, 60),
+          senderNumber: senderNumber.slice(0, 40),
+          amount: totalAmount,
+          action: 'approved',
+          note: adminNote || `Verified unverified payment claim ${claimId}`,
+          adminEmail: actorEmail,
+          createdAt: now,
+        });
+
+        if (customerUid) {
+          const notifId = `notif_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+          tx.set(deps.adminDb!.collection('notifications').doc(notifId), {
+            id: notifId,
+            customerUid,
+            orderId,
+            orderNumber,
+            title: claimedVoucherCode
+              ? `Order Completed — ${orderNumber}`
+              : `Payment Verified — ${orderNumber}`,
+            message: notificationMessage,
+            read: false,
+            createdAt: now,
+          });
+        }
+
+        const logId = `log_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        tx.set(deps.adminDb!.collection('auditLogs').doc(logId), {
+          id: logId,
+          actorEmail,
+          actorRole,
+          action: 'UNVERIFIED_CLAIM_APPROVED',
+          targetType: 'order',
+          targetId: orderId,
+          details: `Claim ${claimId} approved -> Order ${orderNumber} (${orderStatus}, TrxID: ${rawTrxId}, ৳${totalAmount})`,
+          createdAt: now,
+        });
+
+        return {
+          orderId,
+          orderNumber,
+          orderStatus,
+          claimedVoucherCode,
+          voucherSource,
+          notificationMessage,
+          customerUid,
+          customerName,
+          customerEmail,
+          productId,
+          productName: String(c.productName || 'Top-up'),
+          packageId,
+          packageName: String(c.packageName || 'Package'),
+          playerUid,
+          playerName: cleanPlayerName,
+          serverId,
+          totalAmount,
+          paymentMethodName,
+        };
+      });
+
+      deps.markNotificationEventSent(`order:${approveOutcome.orderNumber}`);
+      deps.markNotificationEventSent(`cust_order:${approveOutcome.orderNumber}:verified`);
+      deps.markNotificationEventSent(`cust_order:${approveOutcome.orderNumber}:${approveOutcome.orderStatus}`);
+
+      if (approveOutcome.voucherSource === 'vault' && approveOutcome.claimedVoucherCode) {
+        await writeApiLog(deps.adminDb, {
+          type: 'pin_vault',
+          orderNumber: approveOutcome.orderNumber,
+          endpoint: 'voucherStock',
+          status: 'success',
+          message: `Claimed PIN after admin verification of ${claimId}. Remaining unused: ${remainingStockAfterClaim}.`,
+        });
+        if (remainingStockAfterClaim < 5 && deps.onLowVoucherStock) {
+          void deps.onLowVoucherStock({
+            productId: approveOutcome.productId,
+            productName: approveOutcome.productName,
+            packageId: approveOutcome.packageId,
+            packageName: approveOutcome.packageName,
+            remaining: remainingStockAfterClaim,
+          });
+        }
+      }
+
+      if (approveOutcome.orderStatus === 'completed') {
+        void settleOrderCompletionEffects(deps, approveOutcome.orderId);
+        if (deps.onOrderCompletedPush && approveOutcome.customerUid) {
+          void deps.onOrderCompletedPush({
+            customerUid: approveOutcome.customerUid,
+            orderNumber: approveOutcome.orderNumber,
+            productName: approveOutcome.productName,
+            packageName: approveOutcome.packageName,
+            voucherCode: approveOutcome.claimedVoucherCode || undefined,
+          });
+        }
+      } else {
+        void dispatchDistributorWithLog(deps, {
+          orderId: approveOutcome.orderId,
+          orderNumber: approveOutcome.orderNumber,
+          productId: approveOutcome.productId,
+          productName: approveOutcome.productName,
+          packageId: approveOutcome.packageId,
+          packageName: approveOutcome.packageName,
+          playerUid: approveOutcome.playerUid,
+          serverId: approveOutcome.serverId,
+          amount: approveOutcome.totalAmount,
+        });
+      }
+
+      if (approveOutcome.customerEmail) {
+        void deps.sendCustomerOrderEmail({
+          toEmail: approveOutcome.customerEmail,
+          customerName: approveOutcome.customerName,
+          orderNumber: approveOutcome.orderNumber,
+          orderStatus: approveOutcome.orderStatus,
+          paymentStatus: 'verified',
+          productName: approveOutcome.productName,
+          packageName: approveOutcome.packageName,
+          playerUid: approveOutcome.playerUid,
+          playerName: approveOutcome.playerName || undefined,
+          serverId: approveOutcome.serverId,
+          totalAmount: approveOutcome.totalAmount,
+          paymentMethodName: approveOutcome.paymentMethodName,
+          trxId: rawTrxId,
+          voucherCode: approveOutcome.claimedVoucherCode || undefined,
+          note: approveOutcome.notificationMessage,
+        });
+      }
+
+      void deps.sendTelegramOrderStatusUpdate({
+        orderNumber: approveOutcome.orderNumber,
+        orderStatus: approveOutcome.orderStatus,
+        paymentStatus: 'verified',
+        productName: approveOutcome.productName,
+        packageName: approveOutcome.packageName,
+        playerUid: approveOutcome.playerUid,
+        playerName: approveOutcome.playerName || undefined,
+        totalAmount: approveOutcome.totalAmount,
+        paymentMethodName: approveOutcome.paymentMethodName,
+        trxId: rawTrxId,
+        voucherCode: approveOutcome.claimedVoucherCode || undefined,
+        note: approveOutcome.notificationMessage,
+        customerUid: approveOutcome.customerUid,
+      });
+
+      res.json({
+        ok: true,
+        status: 'approved',
+        orderId: approveOutcome.orderId,
+        orderNumber: approveOutcome.orderNumber,
+        orderStatus: approveOutcome.orderStatus,
+        voucherCode: approveOutcome.claimedVoucherCode,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to process payment claim';
+      if (msg === 'DUPLICATE_TRX_ID') {
+        res.status(409).json({
+          error: 'This Transaction ID (TrxID) has already been verified for another order or deposit.',
+        });
+        return;
+      }
+      if (msg === 'CLAIM_NOT_FOUND') {
+        res.status(404).json({error: 'Payment claim not found'});
+        return;
+      }
+      if (msg.startsWith('ALREADY_')) {
+        res.status(409).json({error: 'This payment claim was already processed'});
+        return;
+      }
+      res.status(500).json({error: msg});
+    }
+  });
+
+  // Admin: Verify & Approve OR Reject a Pending Wallet Top-Up (with duplicate TrxID + walletTransactions audit)
+  app.post('/api/admin/wallet-topups/:id/decide', deps.requireAdmin(), async (req: any, res: Response) => {
+    const session = req.adminSession;
+    if (
+      !session ||
+      (session.role !== 'super_admin' && !session.permissions?.customers && !session.permissions?.payments)
+    ) {
+      res.status(403).json({error: 'Missing permission to review wallet top-ups'});
+      return;
+    }
+    if (!deps.adminDb) {
+      res.status(503).json({error: 'Database unavailable'});
+      return;
+    }
+
+    const topupId = String(req.params.id || '').trim();
+    const decision = req.body?.decision === 'approved' ? 'approved' : req.body?.decision === 'rejected' ? 'rejected' : '';
+    const adminNote = String(req.body?.adminNote || '').trim().slice(0, 400);
+    if (!topupId || !decision) {
+      res.status(400).json({error: 'Top-up ID and decision (approved or rejected) are required'});
+      return;
+    }
+
+    const actorEmail = String(session.email || 'admin');
+    const actorRole = String(session.role || 'staff');
+
+    try {
+      const topupRef = deps.adminDb.collection('walletTopups').doc(topupId);
+      const preTopupSnap = await topupRef.get();
+      if (!preTopupSnap.exists) {
+        res.status(404).json({error: 'Wallet top-up request not found'});
+        return;
+      }
+      const preTopup = preTopupSnap.data() as Record<string, unknown>;
+      const rawTrxId = String(preTopup.trxId || '').trim().toUpperCase();
+      const smsCandidateRef = rawTrxId ? await resolveSmsPaymentRef(deps.adminDb, rawTrxId) : null;
+
+      const outcome = await deps.adminDb.runTransaction(async (tx) => {
+        const freshSnap = await tx.get(topupRef);
+        if (!freshSnap.exists) throw new Error('TOPUP_NOT_FOUND');
+        const t = freshSnap.data() as Record<string, unknown>;
+        if (t.status !== 'pending') throw new Error(`ALREADY_${String(t.status).toUpperCase()}`);
+
+        const customerUid = String(t.customerUid || '').trim();
+        const custRef = customerUid ? deps.adminDb!.collection('customers').doc(customerUid) : null;
+        const trxKey = String(t.trxKey || `${String(t.paymentMethodId || 'manual')}_${rawTrxId}`).replace(
+          /[^a-zA-Z0-9_-]/g,
+          '_',
+        );
+        const trxRef = trxKey ? deps.adminDb!.collection('trxRegistry').doc(trxKey) : null;
+
+        const [custSnap, trxSnap, smsSnap] = await Promise.all([
+          custRef ? tx.get(custRef) : Promise.resolve(null),
+          trxRef ? tx.get(trxRef) : Promise.resolve(null),
+          smsCandidateRef ? tx.get(smsCandidateRef) : Promise.resolve(null),
+        ]);
+
+        const now = FieldValue.serverTimestamp();
+        const amount = Number(t.amount || 0);
+        const custData = custSnap?.exists ? (custSnap.data() as Record<string, unknown>) : {};
+
+        if (decision === 'rejected') {
+          const note = adminNote || 'Deposit TrxID could not be verified.';
+          tx.update(topupRef, {
+            status: 'rejected',
+            adminNote: note,
+            reviewedBy: actorEmail,
+            reviewedAt: now,
+            updatedAt: now,
+          });
+          if (trxRef && trxSnap?.exists && trxSnap.data()?.status === 'pending' && trxSnap.data()?.orderId === topupId) {
+            tx.update(trxRef, {status: 'rejected'});
+          }
+          const histId = `ph_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+          tx.set(deps.adminDb!.collection('paymentHistory').doc(histId), {
+            id: histId,
+            orderId: topupId,
+            orderNumber: topupId,
+            trxId: rawTrxId,
+            paymentMethodName: String(t.paymentMethodName || 'Mobile Banking').slice(0, 60),
+            senderNumber: String(t.senderNumber || 'N/A').slice(0, 40),
+            amount,
+            action: 'rejected',
+            note,
+            adminEmail: actorEmail,
+            createdAt: now,
+          });
+          if (customerUid) {
+            const notifId = `notif_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+            tx.set(deps.adminDb!.collection('notifications').doc(notifId), {
+              id: notifId,
+              customerUid,
+              orderId: topupId,
+              orderNumber: topupId,
+              title: `Wallet Deposit Rejected — ৳${amount}`,
+              message: `Your Add Money request (${rawTrxId}) was rejected. Reason: ${note}`,
+              read: false,
+              createdAt: now,
+            });
+          }
+          const logId = `log_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+          tx.set(deps.adminDb!.collection('auditLogs').doc(logId), {
+            id: logId,
+            actorEmail,
+            actorRole,
+            action: 'WALLET_TOPUP_REJECTED',
+            targetType: 'walletTopup',
+            targetId: topupId,
+            details: `Rejected ৳${amount} deposit (${rawTrxId}) for ${String(t.customerEmail || customerUid)}: ${note}`,
+            createdAt: now,
+          });
+          return {
+            status: 'rejected' as const,
+            amount,
+            newWalletBalance: Number(custData.walletBalance || 0),
+            customerName: String(t.customerName || custData.displayName || 'Customer'),
+            customerEmail: String(t.customerEmail || custData.email || ''),
+            paymentMethodName: String(t.paymentMethodName || 'Mobile Banking'),
+            note,
+          };
+        }
+
+        if (!custRef || !custSnap?.exists) {
+          throw new Error('CUSTOMER_NOT_FOUND');
+        }
+        if (trxSnap?.exists) {
+          const td = trxSnap.data() as {status?: string; orderId?: string};
+          if (td.status === 'verified' && td.orderId !== topupId) {
+            throw new Error('DUPLICATE_TRX_ID');
+          }
+        }
+        if (smsSnap?.exists) {
+          const sd = smsSnap.data() as {used?: boolean; usedOrderId?: string};
+          if (sd.used === true && sd.usedOrderId !== topupId) {
+            throw new Error('DUPLICATE_TRX_ID');
+          }
+        }
+
+        const prevBal = Number(custData.walletBalance || 0);
+        const nextBal = Number((prevBal + amount).toFixed(2));
+        const note = adminNote || `Verified & approved by ${actorEmail}`;
+
+        tx.update(topupRef, {
+          status: 'approved',
+          adminNote: note,
+          reviewedBy: actorEmail,
+          reviewedAt: now,
+          updatedAt: now,
+        });
+        tx.update(custRef, {
+          walletBalance: nextBal,
+          updatedAt: now,
+        });
+        if (trxRef) {
+          tx.set(
+            trxRef,
+            {
+              trxKey,
+              trxId: rawTrxId,
+              orderId: topupId,
+              customerUid,
+              paymentMethodId: String(t.paymentMethodId || 'manual'),
+              amount,
+              status: 'verified',
+              createdAt: trxSnap?.exists ? trxSnap.data()?.createdAt || now : now,
+            },
+            {merge: true},
+          );
+        }
+        if (smsCandidateRef && smsSnap?.exists) {
+          tx.update(smsCandidateRef, {
+            used: true,
+            usedAt: now,
+            usedOrderId: topupId,
+            usedOrderNumber: topupId,
+            usedType: 'wallet_topup',
+          });
+        }
+
+        const wtxId = `wtx_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        tx.set(
+          deps.adminDb!.collection('walletTransactions').doc(wtxId),
+          buildWalletTransactionDoc({
+            id: wtxId,
+            customerUid,
+            customerEmail: String(t.customerEmail || custData.email || ''),
+            supportPin: String(custData.supportPin || ''),
+            type: 'credit',
+            source: 'wallet_topup',
+            amount,
+            balanceBefore: prevBal,
+            balanceAfter: nextBal,
+            reason: `Approved ${String(t.paymentMethodName || 'Mobile Banking')} deposit (TrxID: ${rawTrxId})`,
+            referenceId: topupId,
+            actorEmail,
+            createdAt: now,
+          }),
+        );
+
+        const histId = `ph_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        tx.set(deps.adminDb!.collection('paymentHistory').doc(histId), {
+          id: histId,
+          orderId: topupId,
+          orderNumber: topupId,
+          trxId: rawTrxId,
+          paymentMethodName: String(t.paymentMethodName || 'Mobile Banking').slice(0, 60),
+          senderNumber: String(t.senderNumber || 'N/A').slice(0, 40),
+          amount,
+          action: 'approved',
+          note,
+          adminEmail: actorEmail,
+          createdAt: now,
+        });
+
+        const notifId = `notif_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        tx.set(deps.adminDb!.collection('notifications').doc(notifId), {
+          id: notifId,
+          customerUid,
+          orderId: topupId,
+          orderNumber: topupId,
+          title: `Wallet Deposit Approved — ৳${amount}`,
+          message: `Your Add Money deposit of ৳${amount} (${rawTrxId}) has been verified and credited. New balance: ৳${nextBal}.`,
+          read: false,
+          createdAt: now,
+        });
+
+        const logId = `log_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        tx.set(deps.adminDb!.collection('auditLogs').doc(logId), {
+          id: logId,
+          actorEmail,
+          actorRole,
+          action: 'WALLET_TOPUP_APPROVED',
+          targetType: 'walletTopup',
+          targetId: topupId,
+          details: `Approved ৳${amount} deposit (${rawTrxId}) for ${String(t.customerEmail || customerUid)} · Balance: ৳${prevBal} -> ৳${nextBal}`,
+          createdAt: now,
+        });
+
+        return {
+          status: 'approved' as const,
+          amount,
+          newWalletBalance: nextBal,
+          customerName: String(t.customerName || custData.displayName || 'Customer'),
+          customerEmail: String(t.customerEmail || custData.email || ''),
+          paymentMethodName: String(t.paymentMethodName || 'Mobile Banking'),
+          note,
+        };
+      });
+
+      if (outcome.customerEmail) {
+        void deps.sendCustomerGenericEmail({
+          toEmail: outcome.customerEmail,
+          customerName: outcome.customerName,
+          subject:
+            outcome.status === 'approved'
+              ? `Wallet Deposit Approved — ৳${outcome.amount}`
+              : `Wallet Deposit Rejected — ৳${outcome.amount}`,
+          headline:
+            outcome.status === 'approved'
+              ? 'Your Wallet Deposit Has Been Credited!'
+              : 'Wallet Deposit Request Rejected',
+          message: outcome.note,
+          rows: [
+            {label: 'Deposit ID', value: topupId},
+            {label: 'Amount', value: `৳${outcome.amount}`},
+            {label: 'Payment Method', value: outcome.paymentMethodName},
+            {label: 'TrxID', value: rawTrxId},
+            ...(outcome.status === 'approved' ? [{label: 'New Wallet Balance', value: `৳${outcome.newWalletBalance}`}] : []),
+          ],
+        });
+      }
+
+      res.json({ok: true, status: outcome.status, newWalletBalance: outcome.newWalletBalance});
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to process wallet deposit';
+      if (msg === 'DUPLICATE_TRX_ID') {
+        res.status(409).json({error: 'Duplicate TrxID: already verified for another transaction.'});
+        return;
+      }
+      if (msg === 'TOPUP_NOT_FOUND') {
+        res.status(404).json({error: 'Wallet top-up request not found'});
+        return;
+      }
+      if (msg.startsWith('ALREADY_')) {
+        res.status(409).json({error: 'This wallet top-up was already processed'});
+        return;
+      }
+      res.status(500).json({error: msg});
     }
   });
 
@@ -973,7 +2075,8 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
         }
         const bdtValue = Number((requestedPoints * cfg.loyaltyPointValueBdt).toFixed(2));
         const nextPoints = currentPoints - requestedPoints;
-        const nextWallet = Number((Number(cust.walletBalance || 0) + bdtValue).toFixed(2));
+        const prevWallet = Number(cust.walletBalance || 0);
+        const nextWallet = Number((prevWallet + bdtValue).toFixed(2));
         const now = FieldValue.serverTimestamp();
 
         tx.update(custRef, {
@@ -994,6 +2097,26 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
           note: `Redeemed ${requestedPoints} loyalty points for ৳${bdtValue} wallet credit`,
           createdAt: now,
         });
+
+        const wtxId = `wtx_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        tx.set(
+          deps.adminDb!.collection('walletTransactions').doc(wtxId),
+          buildWalletTransactionDoc({
+            id: wtxId,
+            customerUid: uid,
+            customerEmail: String(cust.email || ''),
+            supportPin: String(cust.supportPin || ''),
+            type: 'credit',
+            source: 'loyalty_redeem',
+            amount: bdtValue,
+            balanceBefore: prevWallet,
+            balanceAfter: nextWallet,
+            reason: `Redeemed ${requestedPoints} loyalty points`,
+            referenceId: evId,
+            actorEmail: String(cust.email || 'customer'),
+            createdAt: now,
+          }),
+        );
 
         return {nextPoints, nextWallet, bdtValue};
       });
@@ -1139,6 +2262,7 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
       productId?: string;
       packageId?: string;
       playerUid?: string;
+      playerName?: string;
       playerIgn?: string;
       serverId?: string;
       customerName?: string;
@@ -1150,12 +2274,14 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
       screenshotUrl?: string;
       couponCode?: string;
       confirmDuplicate?: boolean;
+      submitClaimIfUnverified?: boolean;
     };
 
     const productId = String(body.productId || '').trim().slice(0, 128);
     const packageId = String(body.packageId || '').trim().slice(0, 128);
     const playerUid = String(body.playerUid || '').trim().slice(0, 80);
-    const playerIgn = String(body.playerIgn || '').trim().slice(0, 80);
+    const rawPlayerName = String(body.playerName || body.playerIgn || '').slice(0, 80);
+    const playerName = rawPlayerName.trim().length > 0 ? rawPlayerName : '';
     const serverId = String(body.serverId || 'N/A').trim().slice(0, 80) || 'N/A';
     const rawCustomerName = String(body.customerName || '').trim().slice(0, 100);
     const rawCustomerPhone = String(body.customerPhone || '').trim().slice(0, 30);
@@ -1167,6 +2293,7 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
     const screenshotUrl = String(body.screenshotUrl || '').trim().slice(0, 1000);
     const couponCode = String(body.couponCode || '').trim().toUpperCase().slice(0, 40);
     const confirmDuplicate = Boolean(body.confirmDuplicate);
+    const submitClaimIfUnverified = Boolean(body.submitClaimIfUnverified);
 
     if (!productId || !packageId) {
       res.status(400).json({error: 'Missing required product or package ID'});
@@ -1411,44 +2538,134 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
         const unitCost = Number(selectedPkg.costPrice || 0);
         const netProfit = unitCost > 0 ? Number((totalAmount - unitCost).toFixed(2)) : undefined;
 
-        // Check wallet or SMS verification
-        let paymentStatus: 'pending' | 'verified' = 'pending';
-        let orderStatus: 'pending' | 'processing' | 'completed' = 'pending';
+        // Strict Payment-First Verification (NEVER create unpaid pending orders in `orders`)
+        let paymentStatus: 'verified' = 'verified';
+        let orderStatus: 'processing' | 'completed' = 'processing';
         let matchedSmsPayment = false;
+        let walletBalanceBefore = Number(cust.walletBalance || 0);
+        let unverifiedReason = '';
 
         if (paymentType === 'wallet') {
-          const bal = Number(cust.walletBalance || 0);
-          if (bal < totalAmount) {
-            throw new Error(`Insufficient wallet balance (Available: ৳${bal}, Required: ৳${totalAmount})`);
+          if (walletBalanceBefore < totalAmount) {
+            throw new Error('INSUFFICIENT_WALLET_BALANCE');
           }
           paymentStatus = 'verified';
           orderStatus = 'processing';
-        } else if (smsSnap?.exists) {
-          const sms = smsSnap.data() as {used?: boolean; amount?: number; method?: string};
-          if (sms.used) {
-            throw new Error('DUPLICATE_TRX_ID');
+        } else {
+          if (smsSnap?.exists) {
+            const sms = smsSnap.data() as {used?: boolean; amount?: number; method?: string};
+            if (sms.used) {
+              throw new Error('DUPLICATE_TRX_ID');
+            }
+            const smsAmt = Number(sms.amount || 0);
+            if (smsAmt + 0.01 >= totalAmount) {
+              paymentStatus = 'verified';
+              orderStatus = 'processing';
+              matchedSmsPayment = true;
+            } else {
+              unverifiedReason =
+                smsAmt > 0
+                  ? `প্রদত্ত TrxID (${rawTrxId})-এ প্রাপ্ত পরিমাণ ৳${smsAmt}, কিন্তু অর্ডারের জন্য প্রয়োজন ৳${totalAmount}। অনুগ্রহ করে সঠিক পরিমাণ পেমেন্ট করুন।`
+                  : 'পেমেন্ট পাওয়া যায়নি অথবা TrxID ভুল! আগে নির্ধারিত নাম্বারে টাকা পাঠিয়ে সঠিক TrxID দিন।';
+            }
+          } else {
+            unverifiedReason =
+              'পেমেন্ট পাওয়া যায়নি অথবা TrxID ভুল! আগে নির্ধারিত নাম্বারে টাকা পাঠিয়ে সঠিক TrxID দিন।';
           }
-          const smsAmt = Number(sms.amount || 0);
-          if (smsAmt + 0.01 >= totalAmount) {
-            paymentStatus = 'verified';
-            orderStatus = 'processing';
-            matchedSmsPayment = true;
-          } else if (smsAmt > 0) {
-            fraudReasons.push(`SMS amount mismatch (Received ৳${smsAmt}, Required ৳${totalAmount})`);
+
+          if (!matchedSmsPayment) {
+            if (!submitClaimIfUnverified) {
+              throw new Error(`PAYMENT_NOT_VERIFIED::${unverifiedReason}`);
+            }
+
+            // Submit lightweight claim to `unverifiedPayments` ONLY (never `orders` or `orderTracking`)
+            const resolvedCustomerName = (
+              rawCustomerName ||
+              String(cust.displayName || req.firebaseAuthName || 'Customer')
+            )
+              .trim()
+              .slice(0, 100);
+            const resolvedCustomerPhone = (
+              rawCustomerPhone.length >= 5
+                ? rawCustomerPhone
+                : String(cust.phone || '').trim().length >= 5
+                  ? String(cust.phone).trim()
+                  : 'Not Required'
+            ).slice(0, 30);
+            const resolvedSenderNumber = (
+              rawSenderNumber.length >= 3 ? rawSenderNumber : resolvedCustomerPhone
+            ).slice(0, 40);
+            const claimId = `claim_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+            const now = FieldValue.serverTimestamp();
+
+            tx.set(trxRef, {
+              trxKey,
+              trxId: rawTrxId,
+              orderId: claimId,
+              customerUid: uid,
+              paymentMethodId,
+              amount: totalAmount,
+              status: 'pending',
+              createdAt: now,
+            });
+
+            tx.set(deps.adminDb!.collection('unverifiedPayments').doc(claimId), {
+              id: claimId,
+              customerUid: uid,
+              customerName: resolvedCustomerName,
+              customerEmail: String(req.firebaseAuthEmail || cust.email || ''),
+              customerPhone: resolvedCustomerPhone,
+              supportPin: String(cust.supportPin || ''),
+              productId: product.id,
+              productName: product.name,
+              packageId: selectedPkg.id,
+              packageName: selectedPkg.name,
+              quantityLabel: selectedPkg.quantityLabel || '',
+              playerUid: product.requiresUid === false ? 'N/A' : playerUid,
+              ...(playerName ? {playerName, playerIgn: playerName} : {}),
+              serverId: product.requiresServerId ? serverId : 'N/A',
+              paymentMethodId,
+              paymentMethodName,
+              senderNumber: resolvedSenderNumber,
+              trxId: rawTrxId,
+              trxKey,
+              screenshotUrl,
+              ...(appliedCouponCode ? {couponCode: appliedCouponCode} : {}),
+              unitPrice: basePrice,
+              totalAmount,
+              reason: unverifiedReason.slice(0, 300),
+              status: 'pending',
+              createdAt: now,
+              updatedAt: now,
+            });
+
+            return {
+              claimSubmitted: true as const,
+              claimId,
+              customerName: resolvedCustomerName,
+              customerEmail: String(req.firebaseAuthEmail || cust.email || ''),
+              supportPin: String(cust.supportPin || ''),
+              productName: product.name,
+              packageName: selectedPkg.name,
+              playerUid: product.requiresUid === false ? 'N/A' : playerUid,
+              playerName,
+              paymentMethodName,
+              trxId: rawTrxId,
+              totalAmount,
+            };
           }
         }
 
-        // Claim Vault PIN automatically OR auto-generate UniPin redeem code ONLY if payment is already verified!
+        // Claim Vault PIN automatically OR auto-generate UniPin redeem code ONLY if payment is verified
         let claimedVoucherCode = '';
         let voucherSource: 'vault' | 'auto_generated' | '' = '';
-        if (paymentStatus === 'verified' && pinSnap?.exists && pinSnap.data()?.status === 'unused') {
+        if (pinSnap?.exists && pinSnap.data()?.status === 'unused') {
           claimedVoucherCode = String(pinSnap.data()?.code || '').trim();
           if (claimedVoucherCode) {
             voucherSource = 'vault';
             orderStatus = 'completed';
           }
         } else if (
-          paymentStatus === 'verified' &&
           isVoucherOrUniPinOrder(product.name, selectedPkg.name, product as unknown as Record<string, unknown>) &&
           isAutoGenerateVoucherEnabled(deps, product as unknown as Record<string, unknown>)
         ) {
@@ -1481,19 +2698,36 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
 
         const notificationMessage = claimedVoucherCode
           ? `Payment verified automatically & voucher code delivered instantly (${claimedVoucherCode}).`
-          : paymentStatus === 'verified'
-            ? paymentType === 'wallet'
-              ? 'Paid via Wallet Balance. Top-up is processing.'
-              : 'Payment verified automatically. Processing top-up.'
-            : 'Order placed. Awaiting payment verification.';
+          : paymentType === 'wallet'
+            ? 'Paid via Wallet Balance. Top-up is processing.'
+            : 'Payment verified automatically. Processing top-up.';
 
         // ALL WRITES BELOW
         if (paymentType === 'wallet') {
-          const nextBal = Number((Number(cust.walletBalance || 0) - totalAmount).toFixed(2));
+          const nextBal = Number((walletBalanceBefore - totalAmount).toFixed(2));
           tx.update(custRef, {
             walletBalance: nextBal,
             updatedAt: now,
           });
+          const wtxId = `wtx_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+          tx.set(
+            deps.adminDb!.collection('walletTransactions').doc(wtxId),
+            buildWalletTransactionDoc({
+              id: wtxId,
+              customerUid: uid,
+              customerEmail: String(req.firebaseAuthEmail || cust.email || ''),
+              supportPin: String(cust.supportPin || ''),
+              type: 'debit',
+              source: 'order_payment',
+              amount: totalAmount,
+              balanceBefore: walletBalanceBefore,
+              balanceAfter: nextBal,
+              reason: `Order ${orderNumber} (${product.name} · ${selectedPkg.name})`,
+              referenceId: orderNumber,
+              actorEmail: String(req.firebaseAuthEmail || cust.email || 'customer'),
+              createdAt: now,
+            }),
+          );
         } else {
           tx.set(trxRef, {
             trxKey,
@@ -1502,7 +2736,7 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
             customerUid: uid,
             paymentMethodId,
             amount: totalAmount,
-            status: paymentStatus,
+            status: 'verified',
             createdAt: now,
           });
         }
@@ -1560,7 +2794,7 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
           ...(fraudReasons.length > 0 ? {fraudReasons} : {}),
           distributorStatus: 'none',
           playerUid: product.requiresUid === false ? 'N/A' : playerUid,
-          ...(playerIgn ? {playerIgn} : {}),
+          ...(playerName ? {playerName, playerIgn: playerName} : {}),
           serverId: product.requiresServerId ? serverId : 'N/A',
           paymentType,
           paymentMethodId,
@@ -1580,7 +2814,7 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
                 ? 'Auto-generated & delivered UniPin Redeem Code.'
                 : matchedSmsPayment
                   ? 'Auto-verified via incoming payment SMS.'
-                  : '',
+                  : 'Paid via Wallet Balance.',
           notificationMessage,
           createdAt: now,
           updatedAt: now,
@@ -1600,23 +2834,22 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
           updatedAt: now,
         });
 
-        if (paymentStatus === 'verified') {
-          const notifId = `notif_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-          tx.set(deps.adminDb!.collection('notifications').doc(notifId), {
-            id: notifId,
-            customerUid: uid,
-            orderId,
-            orderNumber,
-            title: claimedVoucherCode
-              ? `Voucher Delivered — ${orderNumber}`
-              : `Payment Verified — ${orderNumber}`,
-            message: notificationMessage,
-            read: false,
-            createdAt: now,
-          });
-        }
+        const notifId = `notif_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        tx.set(deps.adminDb!.collection('notifications').doc(notifId), {
+          id: notifId,
+          customerUid: uid,
+          orderId,
+          orderNumber,
+          title: claimedVoucherCode
+            ? `Voucher Delivered — ${orderNumber}`
+            : `Payment Verified — ${orderNumber}`,
+          message: notificationMessage,
+          read: false,
+          createdAt: now,
+        });
 
         return {
+          claimSubmitted: false as const,
           orderId,
           orderNumber,
           productId: product.id,
@@ -1624,6 +2857,7 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
           packageId: selectedPkg.id,
           packageName: selectedPkg.name,
           playerUid: product.requiresUid === false ? 'N/A' : playerUid,
+          playerName,
           serverId: product.requiresServerId ? serverId : 'N/A',
           customerName: resolvedCustomerName,
           customerEmail: String(req.firebaseAuthEmail || cust.email || ''),
@@ -1645,6 +2879,29 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
           fraudReasons,
         };
       });
+
+      if (txResult.claimSubmitted) {
+        void deps.notifyTelegramAdmins(
+          [
+            `⏳ Unverified Payment Claim Queued`,
+            `🧾 Claim: ${txResult.claimId}`,
+            `🎮 ${txResult.productName} · ${txResult.packageName}`,
+            `🆔 UID: ${txResult.playerUid}${txResult.playerName ? ` (${txResult.playerName})` : ''}`,
+            `💰 ৳${txResult.totalAmount} | 💳 ${txResult.paymentMethodName} | TrxID: ${txResult.trxId}`,
+            `👤 ${txResult.customerName} (${txResult.supportPin ? `PIN ${txResult.supportPin}` : txResult.customerEmail})`,
+          ].join('\n'),
+          {inline_keyboard: [[{text: '🛡️ Open Customers & Trx', callback_data: 'adm:home'}]]},
+        );
+        res.status(202).json({
+          ok: true,
+          claimSubmitted: true,
+          claimId: txResult.claimId,
+          status: 'pending_verification',
+          message:
+            'আপনার পেমেন্ট ক্লেইমটি ম্যানুয়াল ভেরিফিকেশনের জন্য পাঠানো হয়েছে। অ্যাডমিন যাচাই করার সাথে সাথেই অর্ডারটি তৈরি ও প্রসেস হবে।',
+        });
+        return;
+      }
 
       // Deduplicate watcher emails
       deps.markNotificationEventSent(`order:${txResult.orderNumber}`);
@@ -1735,6 +2992,7 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
           ...(txResult.appliedCouponCode ? [{label: 'Coupon', value: `${txResult.appliedCouponCode} (-৳${txResult.couponDiscount})`}] : []),
           ...(txResult.tierDiscount > 0 ? [{label: 'Tier Discount', value: `${txResult.appliedTier.toUpperCase()} (-৳${txResult.tierDiscount})`}] : []),
           {label: 'Player UID', value: txResult.playerUid},
+          ...(txResult.playerName ? [{label: 'Player Name', value: txResult.playerName}] : []),
           {label: 'Server ID', value: txResult.serverId},
           {label: 'Payment Method', value: txResult.paymentMethodName},
           {label: 'TrxID', value: txResult.trxId},
@@ -1755,6 +3013,7 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
           productName: txResult.productName,
           packageName: txResult.packageName,
           playerUid: txResult.playerUid,
+          playerName: txResult.playerName || undefined,
           serverId: txResult.serverId,
           totalAmount: txResult.totalAmount,
           paymentMethodName: txResult.paymentMethodName,
@@ -1774,7 +3033,7 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
       const tgAlertLines = [
         `${txResult.fraudFlag ? '⚠️ [FRAUD FLAG] ' : ''}🛒 New Order: ${txResult.orderNumber}`,
         `🎮 ${txResult.productName} · ${txResult.packageName}`,
-        `🆔 UID: ${txResult.playerUid} | 💰 ৳${txResult.totalAmount}`,
+        `🆔 UID: ${txResult.playerUid}${txResult.playerName ? ` (${txResult.playerName})` : ''} | 💰 ৳${txResult.totalAmount}`,
         `💳 ${txResult.paymentMethodName} | TrxID: ${txResult.trxId}`,
         `👤 ${txResult.customerName} (${txResult.customerEmail})`,
         ...(txResult.matchedSmsPayment ? [`✅ Payment auto-verified via SMS`] : []),
@@ -1804,6 +3063,25 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Checkout failed';
+      if (msg === 'INSUFFICIENT_WALLET_BALANCE') {
+        res.status(400).json({
+          ok: false,
+          code: 'INSUFFICIENT_WALLET_BALANCE',
+          error: 'অপর্যাপ্ত ব্যালেন্স! অনুগ্রহ করে আগে টাকা অ্যাড করুন।',
+        });
+        return;
+      }
+      if (msg.startsWith('PAYMENT_NOT_VERIFIED::')) {
+        recordAndCountWindow(failedTrxAttempts, uid, 60 * 60 * 1000, true);
+        const reasonText = msg.slice('PAYMENT_NOT_VERIFIED::'.length);
+        res.status(400).json({
+          ok: false,
+          code: 'PAYMENT_NOT_VERIFIED',
+          canSubmitClaim: true,
+          error: reasonText,
+        });
+        return;
+      }
       if (msg === 'DUPLICATE_TRX_ID') {
         recordAndCountWindow(failedTrxAttempts, uid, 60 * 60 * 1000, true);
         await writeApiLog(deps.adminDb, {
@@ -1814,6 +3092,8 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
           message: `Duplicate TrxID attempt by UID ${uid}: ${rawTrxId}`,
         });
         res.status(409).json({
+          ok: false,
+          code: 'DUPLICATE_TRX_ID',
           error: 'This Transaction ID (TrxID) has already been used. Please double check your payment.',
         });
         return;
@@ -1987,6 +3267,25 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
             walletBalance: newWalletBalance,
             updatedAt: now,
           });
+          const wtxId = `wtx_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+          tx.set(
+            deps.adminDb!.collection('walletTransactions').doc(wtxId),
+            buildWalletTransactionDoc({
+              id: wtxId,
+              customerUid: uid,
+              customerEmail,
+              supportPin: String(cust.supportPin || ''),
+              type: 'credit',
+              source: 'wallet_topup',
+              amount: numAmount,
+              balanceBefore: prevBalance,
+              balanceAfter: newWalletBalance,
+              reason: `Auto-approved ${pmName} deposit (TrxID: ${rawTrxId})`,
+              referenceId: topupId,
+              actorEmail: 'sms_auto_verifier',
+              createdAt: now,
+            }),
+          );
           const notifId = `notif_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
           tx.set(deps.adminDb!.collection('notifications').doc(notifId), {
             id: notifId,
@@ -2625,7 +3924,253 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
       .where('orderNumber', '==', params.orderNumber)
       .limit(1)
       .get();
-    if (snap.empty) return false;
+
+    // Payment-First path: if no `orders` doc exists yet, fulfill from gateway session stored in `unverifiedPayments`
+    if (snap.empty) {
+      const claimRef = deps.adminDb.collection('unverifiedPayments').doc(params.orderNumber);
+      const claimSnap = await claimRef.get();
+      if (!claimSnap.exists) return false;
+      const preClaim = claimSnap.data() as Record<string, unknown>;
+      if (preClaim.status === 'approved') return true;
+
+      const productId = String(preClaim.productId || '');
+      const packageId = String(preClaim.packageId || '');
+      const packageName = String(preClaim.packageName || '');
+      const [pinLookup, prodSnap] = await Promise.all([
+        findUnusedVoucherPinRef(deps.adminDb, productId, packageId, packageName),
+        productId ? deps.adminDb.collection('products').doc(productId).get() : Promise.resolve(null),
+      ]);
+      const candidatePinRef = pinLookup.pinRef;
+      const remainingAfterClaim = pinLookup.remainingAfter;
+      const productDoc = prodSnap?.exists ? (prodSnap.data() as Record<string, unknown>) : null;
+      const autoGenFallback =
+        !candidatePinRef &&
+        isVoucherOrUniPinOrder(preClaim.productName, preClaim.packageName, productDoc) &&
+        isAutoGenerateVoucherEnabled(deps, productDoc)
+          ? generateUniPinRedeemCode()
+          : '';
+
+      const createdOutcome = await deps.adminDb.runTransaction(async (tx) => {
+        const freshClaimSnap = await tx.get(claimRef);
+        if (!freshClaimSnap.exists) return null;
+        const c = freshClaimSnap.data() as Record<string, unknown>;
+        if (c.status === 'approved') return null;
+
+        const pinSnap = candidatePinRef ? await tx.get(candidatePinRef) : null;
+        let claimedVoucherCode = '';
+        let voucherSource: 'vault' | 'auto_generated' | '' = '';
+        if (pinSnap?.exists && pinSnap.data()?.status === 'unused') {
+          claimedVoucherCode = String(pinSnap.data()?.code || '').trim();
+          if (claimedVoucherCode) voucherSource = 'vault';
+        } else if (autoGenFallback) {
+          claimedVoucherCode = autoGenFallback;
+          voucherSource = 'auto_generated';
+        }
+
+        const nextStatus: 'processing' | 'completed' = claimedVoucherCode ? 'completed' : 'processing';
+        const now = FieldValue.serverTimestamp();
+        const orderId = `ord_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const orderNumber = String(c.orderNumber || params.orderNumber);
+        const msg = claimedVoucherCode
+          ? `Instant payment verified via ${params.provider} & voucher code delivered (${claimedVoucherCode}).`
+          : `Instant payment verified via ${params.provider}. Processing top-up.`;
+
+        const trxId = params.gatewayTrxId || String(c.trxId || `PGW_${orderNumber}`);
+        const totalAmount = Number(c.totalAmount || params.paidAmount || 0);
+        const playerUid = String(c.playerUid || 'N/A');
+        const rawGtwPlayerName = String(c.playerName || c.playerIgn || '').slice(0, 80);
+        const gtwPlayerName = rawGtwPlayerName.trim().length > 0 ? rawGtwPlayerName : '';
+
+        tx.set(deps.adminDb!.collection('orders').doc(orderId), {
+          id: orderId,
+          orderNumber,
+          customerUid: String(c.customerUid || ''),
+          customerName: String(c.customerName || 'Customer'),
+          customerEmail: String(c.customerEmail || ''),
+          customerPhone: String(c.customerPhone || 'Not Required'),
+          productId,
+          productName: String(c.productName || 'Top-up'),
+          productImage: String(c.productImage || ''),
+          packageId,
+          packageName: String(c.packageName || 'Package'),
+          quantityLabel: String(c.quantityLabel || ''),
+          unitPrice: Number(c.unitPrice || totalAmount),
+          flashSaleDiscount: Number(c.flashSaleDiscount || 0),
+          tierDiscount: Number(c.tierDiscount || 0),
+          appliedTier: c.appliedTier || 'regular',
+          totalAmount,
+          playerUid,
+          ...(gtwPlayerName ? {playerName: gtwPlayerName, playerIgn: gtwPlayerName} : {}),
+          serverId: String(c.serverId || 'N/A'),
+          paymentType: 'manual',
+          paymentMethodId: String(c.paymentMethodId || params.provider),
+          paymentMethodName: String(c.paymentMethodName || `${params.provider.toUpperCase()} Instant`),
+          senderNumber: String(c.senderNumber || c.customerPhone || 'Not Required'),
+          trxId,
+          trxKey: String(c.trxKey || `PGW_${orderNumber}`),
+          screenshotUrl: '',
+          voucherCode: claimedVoucherCode,
+          walletRefunded: false,
+          paymentStatus: 'verified',
+          orderStatus: nextStatus,
+          adminNote:
+            voucherSource === 'auto_generated'
+              ? `Verified by ${params.provider} gateway webhook (${params.gatewayTrxId || 'PGW'}) & auto-generated UniPin code.`
+              : `Verified by ${params.provider} gateway webhook (${params.gatewayTrxId || 'PGW'})`,
+          notificationMessage: msg,
+          createdAt: now,
+          updatedAt: now,
+          ...(nextStatus === 'completed' ? {completedAt: now} : {}),
+        });
+
+        tx.update(claimRef, {
+          status: 'approved',
+          approvedOrderId: orderId,
+          approvedOrderNumber: orderNumber,
+          ...(params.gatewayTrxId ? {trxId: params.gatewayTrxId} : {}),
+          adminNote: msg,
+          reviewedBy: `${params.provider}_gateway`,
+          reviewedAt: now,
+          updatedAt: now,
+        });
+
+        if (voucherSource === 'vault' && claimedVoucherCode && candidatePinRef) {
+          tx.update(candidatePinRef, {
+            status: 'claimed',
+            claimedOrderId: orderId,
+            claimedOrderNumber: orderNumber,
+            claimedAt: now,
+          });
+        }
+
+        tx.set(
+          deps.adminDb!.collection('orderTracking').doc(orderNumber),
+          {
+            orderNumber,
+            productName: String(c.productName || 'Top-up'),
+            packageName: String(c.packageName || 'Package'),
+            playerUidMasked: maskPlayerUid(playerUid),
+            paymentStatus: 'verified',
+            orderStatus: nextStatus,
+            notificationMessage: msg,
+            createdAt: now,
+            updatedAt: now,
+          },
+          {merge: true},
+        );
+
+        const customerUid = String(c.customerUid || '');
+        if (customerUid) {
+          const notifId = `notif_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+          tx.set(deps.adminDb!.collection('notifications').doc(notifId), {
+            id: notifId,
+            customerUid,
+            orderId,
+            orderNumber,
+            title: claimedVoucherCode
+              ? `Order Completed — ${orderNumber}`
+              : `Instant Payment Verified — ${orderNumber}`,
+            message: msg,
+            read: false,
+            createdAt: now,
+          });
+        }
+
+        return {
+          orderId,
+          orderNumber,
+          customerUid,
+          customerName: String(c.customerName || 'Customer'),
+          customerEmail: String(c.customerEmail || ''),
+          productId,
+          productName: String(c.productName || 'Top-up'),
+          packageId,
+          packageName: String(c.packageName || 'Package'),
+          playerUid,
+          playerName: gtwPlayerName,
+          serverId: String(c.serverId || 'N/A'),
+          totalAmount,
+          nextStatus,
+          claimedVoucherCode,
+          voucherSource,
+          msg,
+        };
+      });
+
+      if (!createdOutcome) return false;
+
+      if (createdOutcome.voucherSource === 'vault' && createdOutcome.claimedVoucherCode && remainingAfterClaim < 5 && deps.onLowVoucherStock) {
+        void deps.onLowVoucherStock({
+          productId: createdOutcome.productId,
+          productName: createdOutcome.productName,
+          packageId: createdOutcome.packageId,
+          packageName: createdOutcome.packageName,
+          remaining: remainingAfterClaim,
+        });
+      }
+
+      if (createdOutcome.nextStatus === 'completed') {
+        void settleOrderCompletionEffects(deps, createdOutcome.orderId);
+        if (deps.onOrderCompletedPush && createdOutcome.customerUid) {
+          void deps.onOrderCompletedPush({
+            customerUid: createdOutcome.customerUid,
+            orderNumber: createdOutcome.orderNumber,
+            productName: createdOutcome.productName,
+            packageName: createdOutcome.packageName,
+            voucherCode: createdOutcome.claimedVoucherCode || undefined,
+          });
+        }
+      } else {
+        void dispatchDistributorWithLog(deps, {
+          orderId: createdOutcome.orderId,
+          orderNumber: createdOutcome.orderNumber,
+          productId: createdOutcome.productId,
+          productName: createdOutcome.productName,
+          packageId: createdOutcome.packageId,
+          packageName: createdOutcome.packageName,
+          playerUid: createdOutcome.playerUid,
+          serverId: createdOutcome.serverId,
+          amount: createdOutcome.totalAmount,
+        });
+      }
+
+      if (createdOutcome.customerEmail) {
+        void deps.sendCustomerOrderEmail({
+          toEmail: createdOutcome.customerEmail,
+          customerName: createdOutcome.customerName,
+          orderNumber: createdOutcome.orderNumber,
+          orderStatus: createdOutcome.nextStatus,
+          paymentStatus: 'verified',
+          productName: createdOutcome.productName,
+          packageName: createdOutcome.packageName,
+          playerUid: createdOutcome.playerUid,
+          playerName: createdOutcome.playerName || undefined,
+          serverId: createdOutcome.serverId,
+          totalAmount: createdOutcome.totalAmount,
+          paymentMethodName: params.provider.toUpperCase(),
+          trxId: params.gatewayTrxId || createdOutcome.orderNumber,
+          voucherCode: createdOutcome.claimedVoucherCode || undefined,
+          note: createdOutcome.msg,
+        });
+      }
+
+      void deps.notifyTelegramAdmins(
+        [
+          `⚡ Gateway Payment Verified (${params.provider.toUpperCase()})!`,
+          `🧾 Order: ${createdOutcome.orderNumber} (${createdOutcome.nextStatus.toUpperCase()})`,
+          `🎮 ${createdOutcome.productName} · ${createdOutcome.packageName}`,
+          `🆔 UID: ${createdOutcome.playerUid}${createdOutcome.playerName ? ` (${createdOutcome.playerName})` : ''}`,
+          `💰 ৳${createdOutcome.totalAmount} | 🔑 ${params.gatewayTrxId || 'PGW'}`,
+        ].join('\n'),
+        {
+          inline_keyboard: [
+            [{text: `🔎 Inspect ${createdOutcome.orderNumber}`, callback_data: deps.makeAdminOrderCallback(createdOutcome.orderId)}],
+          ],
+        },
+      );
+      return true;
+    }
+
     const orderDoc = snap.docs[0];
     const preData = orderDoc.data() as Record<string, unknown>;
     if (preData.paymentStatus === 'verified') return true;
@@ -2832,8 +4377,10 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
       const custSnap = await tx.get(custRef);
       if (!custSnap.exists) return null;
 
+      const custData = custSnap.data() as Record<string, unknown>;
+      const prevWalletBalance = Number(custData.walletBalance || 0);
       const amount = Number(t.amount || 0);
-      const nextWalletBalance = Number((Number(custSnap.data()?.walletBalance || 0) + amount).toFixed(2));
+      const nextWalletBalance = Number((prevWalletBalance + amount).toFixed(2));
       const now = FieldValue.serverTimestamp();
 
       tx.update(topupRef, {
@@ -2843,6 +4390,26 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
         updatedAt: now,
       });
       tx.update(custRef, {walletBalance: nextWalletBalance, updatedAt: now});
+
+      const wtxId = `wtx_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      tx.set(
+        deps.adminDb!.collection('walletTransactions').doc(wtxId),
+        buildWalletTransactionDoc({
+          id: wtxId,
+          customerUid,
+          customerEmail: String(t.customerEmail || custData.email || ''),
+          supportPin: String(custData.supportPin || ''),
+          type: 'credit',
+          source: 'wallet_topup',
+          amount,
+          balanceBefore: prevWalletBalance,
+          balanceAfter: nextWalletBalance,
+          reason: `Instant ${params.provider} gateway deposit (${params.gatewayTrxId || params.topupId})`,
+          referenceId: params.topupId,
+          actorEmail: `${params.provider}_gateway`,
+          createdAt: now,
+        }),
+      );
 
       const notifId = `notif_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
       tx.set(deps.adminDb!.collection('notifications').doc(notifId), {
@@ -2946,7 +4513,8 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
         const productId = String(req.body.productId).trim();
         const packageId = String(req.body.packageId).trim();
         const playerUid = String(req.body.playerUid || 'N/A').trim();
-        const playerIgn = String(req.body.playerIgn || '').trim().slice(0, 80);
+        const rawGtwPlayerName = String(req.body.playerName || req.body.playerIgn || '').slice(0, 80);
+        const playerName = rawGtwPlayerName.trim().length > 0 ? rawGtwPlayerName : '';
         const serverId = String(req.body.serverId || 'N/A').trim();
         const [prodSnap, custSnap, flashSnap] = await Promise.all([
           deps.adminDb.collection('products').doc(productId).get(),
@@ -2978,16 +4546,17 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
         const tierDisc = tierPct > 0 ? Number(((afterFlash * tierPct) / 100).toFixed(2)) : 0;
         finalAmount = Math.max(1, Number((afterFlash - tierDisc).toFixed(2)));
 
-        const orderId = `ord_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
         const orderNumber = generateOrderNumber();
         const now = FieldValue.serverTimestamp();
-        await deps.adminDb.collection('orders').doc(orderId).set({
-          id: orderId,
+        // Payment-First: store gateway checkout intent in `unverifiedPayments` instead of creating an unpaid `pending` doc in `orders`
+        await deps.adminDb.collection('unverifiedPayments').doc(orderNumber).set({
+          id: orderNumber,
           orderNumber,
           customerUid: uid,
           customerName,
           customerEmail,
           customerPhone,
+          supportPin: String(cust.supportPin || ''),
           productId: prod.id,
           productName: prod.name,
           productImage: prod.images?.[0] || '',
@@ -3000,32 +4569,17 @@ export function registerCommerceRoutes(app: Express, deps: CommerceDeps): void {
           appliedTier: tier,
           totalAmount: finalAmount,
           playerUid,
-          ...(playerIgn ? {playerIgn} : {}),
+          ...(playerName ? {playerName, playerIgn: playerName} : {}),
           serverId,
-          paymentType: 'manual',
           paymentMethodId: cfg.gatewayProvider,
           paymentMethodName: `${cfg.gatewayProvider.toUpperCase()} Instant`,
           senderNumber: customerPhone,
           trxId: `PGW_${orderNumber}`,
           trxKey: `PGW_${orderNumber}`,
           screenshotUrl: '',
-          voucherCode: '',
-          walletRefunded: false,
-          paymentStatus: 'pending',
-          orderStatus: 'pending',
-          adminNote: `Initiated ${cfg.gatewayProvider} instant checkout`,
-          notificationMessage: 'Awaiting instant payment gateway confirmation.',
-          createdAt: now,
-          updatedAt: now,
-        });
-        await deps.adminDb.collection('orderTracking').doc(orderNumber).set({
-          orderNumber,
-          productName: prod.name,
-          packageName: pkg.name,
-          playerUidMasked: maskPlayerUid(playerUid),
-          paymentStatus: 'pending',
-          orderStatus: 'pending',
-          notificationMessage: 'Awaiting instant payment gateway confirmation.',
+          isGatewaySession: true,
+          reason: `Initiated ${cfg.gatewayProvider} instant checkout`,
+          status: 'pending',
           createdAt: now,
           updatedAt: now,
         });
@@ -3632,6 +5186,308 @@ export async function reconcilePendingTransactionsForSms(
     console.error('[SMS Reconcile Orders] Error:', err instanceof Error ? err.message : err);
   }
 
+  // 1B. Check Pending Unverified Payment Claims matching this TrxID & amount >= totalAmount
+  try {
+    const pendingClaimsSnap = await deps.adminDb
+      .collection('unverifiedPayments')
+      .where('status', '==', 'pending')
+      .get();
+
+    const matchedClaimDoc = pendingClaimsSnap.docs.find((d) => {
+      const c = d.data() as Record<string, unknown>;
+      if (c.isGatewaySession === true) return false;
+      const claimTrx = String(c.trxId || '').trim().toUpperCase();
+      const requiredTotal = Number(c.totalAmount || 0);
+      return claimTrx === upperTrx && requiredTotal > 0 && smsAmt + 0.01 >= requiredTotal;
+    });
+
+    if (matchedClaimDoc) {
+      const c = matchedClaimDoc.data() as Record<string, unknown>;
+      const productId = String(c.productId || '').trim();
+      const packageId = String(c.packageId || '').trim();
+      const packageName = String(c.packageName || '').trim();
+      const [pinLookup, prodSnap] = await Promise.all([
+        findUnusedVoucherPinRef(deps.adminDb, productId, packageId, packageName),
+        productId ? deps.adminDb.collection('products').doc(productId).get() : Promise.resolve(null),
+      ]);
+      const candidatePinRef = pinLookup.pinRef;
+      const remainingStockAfterClaim = pinLookup.remainingAfter;
+      const productDoc = prodSnap?.exists ? (prodSnap.data() as Record<string, unknown>) : null;
+      const autoGenSmsFallback =
+        !candidatePinRef &&
+        isVoucherOrUniPinOrder(c.productName, c.packageName, productDoc) &&
+        isAutoGenerateVoucherEnabled(deps, productDoc)
+          ? generateUniPinRedeemCode()
+          : '';
+
+      const claimOutcome = await deps.adminDb.runTransaction(async (tx) => {
+        const claimRef = matchedClaimDoc.ref;
+        const trxKey = String(c.trxKey || '').trim();
+        const trxRef = trxKey ? deps.adminDb!.collection('trxRegistry').doc(trxKey) : null;
+
+        const [smsSnap, freshClaimSnap, trxSnap, pinSnap] = await Promise.all([
+          tx.get(smsRef),
+          tx.get(claimRef),
+          trxRef ? tx.get(trxRef) : Promise.resolve(null),
+          candidatePinRef ? tx.get(candidatePinRef) : Promise.resolve(null),
+        ]);
+
+        if (!smsSnap.exists || smsSnap.data()?.used === true) return null;
+        if (!freshClaimSnap.exists) return null;
+        const freshClaim = freshClaimSnap.data() as Record<string, unknown>;
+        if (freshClaim.status !== 'pending') return null;
+
+        let claimedVoucherCode = '';
+        let voucherSource: 'vault' | 'auto_generated' | '' = '';
+        if (pinSnap?.exists && pinSnap.data()?.status === 'unused') {
+          claimedVoucherCode = String(pinSnap.data()?.code || '').trim();
+          if (claimedVoucherCode) voucherSource = 'vault';
+        } else if (autoGenSmsFallback) {
+          claimedVoucherCode = autoGenSmsFallback;
+          voucherSource = 'auto_generated';
+        }
+
+        const nextOrderStatus: 'processing' | 'completed' = claimedVoucherCode ? 'completed' : 'processing';
+        const orderId = `ord_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const orderNumber = String(freshClaim.orderNumber || '').trim() || generateOrderNumber();
+        const notificationMessage = claimedVoucherCode
+          ? `Payment verified automatically & voucher code delivered instantly (${claimedVoucherCode}).`
+          : 'Payment verified automatically. Processing top-up.';
+        const now = FieldValue.serverTimestamp();
+        const playerUid = String(freshClaim.playerUid || 'N/A');
+        const rawSmsPlayerName = String(freshClaim.playerName || freshClaim.playerIgn || '').slice(0, 80);
+        const smsPlayerName = rawSmsPlayerName.trim().length > 0 ? rawSmsPlayerName : '';
+
+        tx.update(smsRef, {
+          used: true,
+          usedAt: now,
+          usedOrderId: orderId,
+          usedOrderNumber: orderNumber,
+        });
+
+        tx.set(deps.adminDb!.collection('orders').doc(orderId), {
+          id: orderId,
+          orderNumber,
+          customerUid: String(freshClaim.customerUid || ''),
+          customerName: String(freshClaim.customerName || 'Customer'),
+          customerEmail: String(freshClaim.customerEmail || ''),
+          customerPhone: String(freshClaim.customerPhone || 'Not Required'),
+          productId,
+          productName: String(freshClaim.productName || 'Top-up'),
+          productImage: String(freshClaim.productImage || ''),
+          packageId,
+          packageName: String(freshClaim.packageName || 'Package'),
+          quantityLabel: String(freshClaim.quantityLabel || ''),
+          unitPrice: Number(freshClaim.unitPrice || freshClaim.totalAmount || smsAmt),
+          totalAmount: Number(freshClaim.totalAmount || smsAmt),
+          ...(freshClaim.couponCode ? {couponCode: String(freshClaim.couponCode)} : {}),
+          loyaltyPointsEarned: 0,
+          fraudFlag: false,
+          fraudScore: 0,
+          distributorStatus: 'none',
+          playerUid,
+          ...(smsPlayerName ? {playerName: smsPlayerName, playerIgn: smsPlayerName} : {}),
+          serverId: String(freshClaim.serverId || 'N/A'),
+          paymentType: 'manual',
+          paymentMethodId: String(freshClaim.paymentMethodId || 'manual'),
+          paymentMethodName: String(freshClaim.paymentMethodName || sms.method),
+          senderNumber: String(freshClaim.senderNumber || 'N/A'),
+          trxId: upperTrx,
+          trxKey,
+          screenshotUrl: String(freshClaim.screenshotUrl || ''),
+          voucherCode: claimedVoucherCode,
+          walletRefunded: false,
+          paymentStatus: 'verified',
+          orderStatus: nextOrderStatus,
+          adminNote:
+            voucherSource === 'vault'
+              ? `Auto-promoted claim ${freshClaimSnap.id} via incoming ${sms.method} SMS (৳${smsAmt}) & delivered PIN from Vault.`
+              : voucherSource === 'auto_generated'
+                ? `Auto-promoted claim ${freshClaimSnap.id} via incoming ${sms.method} SMS (৳${smsAmt}) & auto-generated UniPin code.`
+                : `Auto-promoted claim ${freshClaimSnap.id} via incoming ${sms.method} SMS (৳${smsAmt}).`,
+          notificationMessage,
+          createdAt: now,
+          updatedAt: now,
+          ...(nextOrderStatus === 'completed' ? {completedAt: now} : {}),
+        });
+
+        tx.set(deps.adminDb!.collection('orderTracking').doc(orderNumber), {
+          orderNumber,
+          productName: String(freshClaim.productName || 'Top-up').slice(0, 120),
+          packageName: String(freshClaim.packageName || 'Package').slice(0, 120),
+          playerUidMasked: maskPlayerUid(playerUid),
+          paymentStatus: 'verified',
+          orderStatus: nextOrderStatus,
+          notificationMessage,
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        tx.update(claimRef, {
+          status: 'approved',
+          approvedOrderId: orderId,
+          approvedOrderNumber: orderNumber,
+          adminNote: `Auto-verified via incoming ${sms.method} SMS (৳${smsAmt})`,
+          reviewedBy: 'sms_auto_verifier',
+          reviewedAt: now,
+          updatedAt: now,
+        });
+
+        if (trxRef && trxSnap?.exists) {
+          tx.update(trxRef, {status: 'verified', orderId});
+        }
+
+        if (voucherSource === 'vault' && claimedVoucherCode && candidatePinRef) {
+          tx.update(candidatePinRef, {
+            status: 'claimed',
+            claimedOrderId: orderId,
+            claimedOrderNumber: orderNumber,
+            claimedAt: now,
+          });
+        }
+
+        const histId = `ph_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        tx.set(deps.adminDb!.collection('paymentHistory').doc(histId), {
+          id: histId,
+          orderId,
+          orderNumber,
+          trxId: upperTrx,
+          paymentMethodName: String(freshClaim.paymentMethodName || sms.method).slice(0, 60),
+          senderNumber: String(freshClaim.senderNumber || 'N/A').slice(0, 40),
+          amount: Number(freshClaim.totalAmount || smsAmt),
+          action: 'approved',
+          note: `Auto-promoted claim ${freshClaimSnap.id} via incoming ${sms.method} SMS (৳${smsAmt}).`,
+          adminEmail: 'sms_auto_verifier',
+          createdAt: now,
+        });
+
+        const customerUid = String(freshClaim.customerUid || '').trim();
+        if (customerUid) {
+          const notifId = `notif_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+          tx.set(deps.adminDb!.collection('notifications').doc(notifId), {
+            id: notifId,
+            customerUid,
+            orderId,
+            orderNumber,
+            title: claimedVoucherCode ? `Order Completed — ${orderNumber}` : `Payment Verified — ${orderNumber}`,
+            message: notificationMessage,
+            read: false,
+            createdAt: now,
+          });
+        }
+
+        return {
+          orderId,
+          orderNumber,
+          customerUid,
+          customerName: String(freshClaim.customerName || 'Customer'),
+          customerEmail: String(freshClaim.customerEmail || ''),
+          productId,
+          productName: String(freshClaim.productName || 'Top-up'),
+          packageId,
+          packageName: String(freshClaim.packageName || 'Package'),
+          playerUid,
+          playerName: smsPlayerName,
+          serverId: String(freshClaim.serverId || 'N/A'),
+          totalAmount: Number(freshClaim.totalAmount || smsAmt),
+          paymentMethodName: String(freshClaim.paymentMethodName || sms.method),
+          orderStatus: nextOrderStatus,
+          claimedVoucherCode,
+          voucherSource,
+          notificationMessage,
+        };
+      });
+
+      if (claimOutcome) {
+        deps.markNotificationEventSent(`order:${claimOutcome.orderNumber}`);
+        deps.markNotificationEventSent(`cust_order:${claimOutcome.orderNumber}:verified`);
+        deps.markNotificationEventSent(`cust_order:${claimOutcome.orderNumber}:${claimOutcome.orderStatus}`);
+
+        if (claimOutcome.voucherSource === 'vault' && claimOutcome.claimedVoucherCode && remainingStockAfterClaim < 5 && deps.onLowVoucherStock) {
+          void deps.onLowVoucherStock({
+            productId: claimOutcome.productId,
+            productName: claimOutcome.productName,
+            packageId: claimOutcome.packageId,
+            packageName: claimOutcome.packageName,
+            remaining: remainingStockAfterClaim,
+          });
+        }
+
+        if (claimOutcome.orderStatus !== 'completed') {
+          void dispatchDistributorWithLog(deps, {
+            orderId: claimOutcome.orderId,
+            orderNumber: claimOutcome.orderNumber,
+            productId: claimOutcome.productId,
+            productName: claimOutcome.productName,
+            packageId: claimOutcome.packageId,
+            packageName: claimOutcome.packageName,
+            playerUid: claimOutcome.playerUid,
+            serverId: claimOutcome.serverId,
+            amount: claimOutcome.totalAmount,
+          });
+        } else {
+          void settleOrderCompletionEffects(deps, claimOutcome.orderId);
+          if (deps.onOrderCompletedPush && claimOutcome.customerUid) {
+            void deps.onOrderCompletedPush({
+              customerUid: claimOutcome.customerUid,
+              orderNumber: claimOutcome.orderNumber,
+              productName: claimOutcome.productName,
+              packageName: claimOutcome.packageName,
+              voucherCode: claimOutcome.claimedVoucherCode || undefined,
+            });
+          }
+        }
+
+        if (claimOutcome.customerEmail) {
+          void deps.sendCustomerOrderEmail({
+            toEmail: claimOutcome.customerEmail,
+            customerName: claimOutcome.customerName,
+            orderNumber: claimOutcome.orderNumber,
+            orderStatus: claimOutcome.orderStatus,
+            paymentStatus: 'verified',
+            productName: claimOutcome.productName,
+            packageName: claimOutcome.packageName,
+            playerUid: claimOutcome.playerUid,
+            playerName: claimOutcome.playerName || undefined,
+            serverId: claimOutcome.serverId,
+            totalAmount: claimOutcome.totalAmount,
+            paymentMethodName: claimOutcome.paymentMethodName,
+            trxId: upperTrx,
+            voucherCode: claimOutcome.claimedVoucherCode || undefined,
+            note: claimOutcome.notificationMessage,
+          });
+        }
+
+        void deps.notifyTelegramAdmins(
+          [
+            `⚡ Claim Auto-Verified by Incoming ${sms.method} SMS!`,
+            `🧾 Order: ${claimOutcome.orderNumber} (${claimOutcome.orderStatus.toUpperCase()})`,
+            `🎮 ${claimOutcome.productName} · ${claimOutcome.packageName}`,
+            `🆔 UID: ${claimOutcome.playerUid}${claimOutcome.playerName ? ` (${claimOutcome.playerName})` : ''}`,
+            `💰 ৳${claimOutcome.totalAmount} | 🔑 TrxID: ${upperTrx}`,
+          ].join('\n'),
+          {
+            inline_keyboard: [
+              [{text: `🔎 Inspect ${claimOutcome.orderNumber}`, callback_data: deps.makeAdminOrderCallback(claimOutcome.orderId)}],
+            ],
+          },
+        );
+
+        return {
+          matched: true,
+          matchedType: 'order',
+          orderId: claimOutcome.orderId,
+          orderNumber: claimOutcome.orderNumber,
+          orderStatus: claimOutcome.orderStatus,
+          voucherCode: claimOutcome.claimedVoucherCode || undefined,
+          amount: claimOutcome.totalAmount,
+        };
+      }
+    }
+  } catch (err) {
+    console.error('[SMS Reconcile UnverifiedClaims] Error:', err instanceof Error ? err.message : err);
+  }
+
   // 2. Check existing Pending Add Money Wallet Deposits matching this TrxID (case-insensitive) & amount >= topup.amount
   try {
     const pendingTopupsSnap = await deps.adminDb
@@ -3668,8 +5524,9 @@ export async function reconcilePendingTransactionsForSms(
         const freshTopup = freshTopupSnap.data() as Record<string, unknown>;
         if (freshTopup.status !== 'pending') return null;
 
+        const custData = custSnap.data() as Record<string, unknown>;
         const topupAmount = Number(freshTopup.amount || 0);
-        const prevBalance = Number(custSnap.data()?.walletBalance || 0);
+        const prevBalance = Number(custData.walletBalance || 0);
         const newWalletBalance = Number((prevBalance + topupAmount).toFixed(2));
         const now = FieldValue.serverTimestamp();
         const topupId = freshTopupSnap.id;
@@ -3693,6 +5550,26 @@ export async function reconcilePendingTransactionsForSms(
           updatedAt: now,
         });
 
+        const wtxId = `wtx_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        tx.set(
+          deps.adminDb!.collection('walletTransactions').doc(wtxId),
+          buildWalletTransactionDoc({
+            id: wtxId,
+            customerUid,
+            customerEmail: String(freshTopup.customerEmail || custData.email || ''),
+            supportPin: String(custData.supportPin || ''),
+            type: 'credit',
+            source: 'wallet_topup',
+            amount: topupAmount,
+            balanceBefore: prevBalance,
+            balanceAfter: newWalletBalance,
+            reason: `Auto-approved ${String(freshTopup.paymentMethodName || sms.method)} deposit (TrxID: ${upperTrx})`,
+            referenceId: topupId,
+            actorEmail: 'sms_auto_verifier',
+            createdAt: now,
+          }),
+        );
+
         if (trxRef && trxSnap?.exists) {
           tx.update(trxRef, {status: 'verified'});
         }
@@ -3712,8 +5589,8 @@ export async function reconcilePendingTransactionsForSms(
         return {
           topupId,
           customerUid,
-          customerName: String(freshTopup.customerName || custSnap.data()?.displayName || 'Customer'),
-          customerEmail: String(freshTopup.customerEmail || custSnap.data()?.email || ''),
+          customerName: String(freshTopup.customerName || custData.displayName || 'Customer'),
+          customerEmail: String(freshTopup.customerEmail || custData.email || ''),
           paymentMethodName: String(freshTopup.paymentMethodName || sms.method),
           amount: topupAmount,
           newWalletBalance,

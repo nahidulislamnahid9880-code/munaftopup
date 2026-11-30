@@ -182,6 +182,7 @@ export interface Order {
   distributorStatus?: 'none' | 'dispatched' | 'success' | 'failed';
   distributorRef?: string;
   playerUid: string;
+  playerName?: string;
   playerIgn?: string;
   serverId: string;
   paymentType?: 'manual' | 'wallet';
@@ -238,6 +239,7 @@ export interface CustomerProfile {
   email: string;
   photoURL: string;
   phone: string;
+  supportPin?: string;
   walletBalance: number;
   suspended: boolean;
   suspendedReason: string;
@@ -507,4 +509,62 @@ export interface BroadcastHistoryEntry {
   completedAt?: unknown;
   createdAtMs?: number;
   completedAtMs?: number;
+}
+
+export interface UnverifiedPayment {
+  id: string;
+  customerUid: string;
+  customerName: string;
+  customerEmail: string;
+  customerPhone: string;
+  supportPin?: string;
+  productId: string;
+  productName: string;
+  packageId: string;
+  packageName: string;
+  quantityLabel?: string;
+  playerUid: string;
+  playerName?: string;
+  playerIgn?: string;
+  serverId: string;
+  paymentMethodId: string;
+  paymentMethodName: string;
+  senderNumber: string;
+  trxId: string;
+  trxKey: string;
+  screenshotUrl?: string;
+  couponCode?: string;
+  unitPrice?: number;
+  totalAmount: number;
+  reason?: string;
+  status: 'pending' | 'approved' | 'rejected';
+  approvedOrderId?: string;
+  approvedOrderNumber?: string;
+  adminNote?: string;
+  reviewedBy?: string;
+  reviewedAt?: unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface WalletTransaction {
+  id: string;
+  customerUid: string;
+  customerEmail?: string;
+  supportPin?: string;
+  type: 'credit' | 'debit';
+  source:
+    | 'admin_adjustment'
+    | 'wallet_topup'
+    | 'order_payment'
+    | 'order_refund'
+    | 'loyalty_redeem'
+    | 'referral_bonus';
+  amount: number;
+  balanceBefore: number;
+  balanceAfter: number;
+  reason: string;
+  referenceId?: string;
+  actorEmail?: string;
+  createdAt?: unknown;
 }

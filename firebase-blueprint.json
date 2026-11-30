@@ -121,6 +121,8 @@
         "distributorStatus": { "type": "string", "enum": ["none", "dispatched", "success", "failed"] },
         "distributorRef": { "type": "string", "maxLength": 128 },
         "playerUid": { "type": "string", "maxLength": 80 },
+        "playerName": { "type": "string", "maxLength": 80 },
+        "playerIgn": { "type": "string", "maxLength": 80 },
         "serverId": { "type": "string", "maxLength": 80 },
         "paymentType": { "type": "string", "enum": ["manual", "wallet"] },
         "paymentMethodId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
@@ -207,6 +209,7 @@
         "email": { "type": "string", "maxLength": 160 },
         "photoURL": { "type": "string", "maxLength": 1000 },
         "phone": { "type": "string", "maxLength": 30 },
+        "supportPin": { "type": "string", "pattern": "^[0-9]{6}$", "maxLength": 6 },
         "walletBalance": { "type": "number" },
         "suspended": { "type": "boolean" },
         "suspendedReason": { "type": "string", "maxLength": 300 },
@@ -533,6 +536,68 @@
         "completedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["broadcastId", "subject", "severity", "totalRecipients", "submittedCount", "failedCount", "status", "createdAt"]
+    },
+    "UnverifiedPayment": {
+      "title": "UnverifiedPayment",
+      "description": "Lightweight unverified payment claim awaiting manual admin verification before any real order is created.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "customerUid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 100 },
+        "customerEmail": { "type": "string", "maxLength": 160 },
+        "customerPhone": { "type": "string", "maxLength": 30 },
+        "supportPin": { "type": "string", "maxLength": 12 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "productName": { "type": "string", "maxLength": 120 },
+        "packageId": { "type": "string", "maxLength": 128 },
+        "packageName": { "type": "string", "maxLength": 120 },
+        "quantityLabel": { "type": "string", "maxLength": 80 },
+        "playerUid": { "type": "string", "maxLength": 80 },
+        "playerName": { "type": "string", "maxLength": 80 },
+        "playerIgn": { "type": "string", "maxLength": 80 },
+        "serverId": { "type": "string", "maxLength": 80 },
+        "paymentMethodId": { "type": "string", "maxLength": 128 },
+        "paymentMethodName": { "type": "string", "maxLength": 60 },
+        "senderNumber": { "type": "string", "maxLength": 40 },
+        "trxId": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "trxKey": { "type": "string", "maxLength": 128 },
+        "screenshotUrl": { "type": "string", "maxLength": 1000 },
+        "couponCode": { "type": "string", "maxLength": 40 },
+        "unitPrice": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "approvedOrderId": { "type": "string", "maxLength": 128 },
+        "approvedOrderNumber": { "type": "string", "maxLength": 32 },
+        "adminNote": { "type": "string", "maxLength": 500 },
+        "reviewedBy": { "type": "string", "maxLength": 160 },
+        "reviewedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "customerUid", "productId", "packageId", "totalAmount", "paymentMethodId", "trxId", "trxKey", "status", "createdAt", "updatedAt"]
+    },
+    "WalletTransaction": {
+      "title": "WalletTransaction",
+      "description": "Immutable wallet credit/debit ledger recording manual admin adjustments, deposits, order payments, and refunds.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "customerUid": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "customerEmail": { "type": "string", "maxLength": 160 },
+        "supportPin": { "type": "string", "maxLength": 12 },
+        "type": { "type": "string", "enum": ["credit", "debit"] },
+        "source": { "type": "string", "enum": ["admin_adjustment", "wallet_topup", "order_payment", "order_refund", "loyalty_redeem", "referral_bonus"] },
+        "amount": { "type": "number" },
+        "balanceBefore": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 500 },
+        "referenceId": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "customerUid", "type", "source", "amount", "balanceBefore", "balanceAfter", "reason", "createdAt"]
     }
   },
   "firestore": {
@@ -635,6 +700,14 @@
     "/broadcastHistory/{broadcastId}": {
       "schema": { "$ref": "#/entities/BroadcastHistory" },
       "description": "Server-managed broadcast email and live notice audit history."
+    },
+    "/unverifiedPayments/{claimId}": {
+      "schema": { "$ref": "#/entities/UnverifiedPayment" },
+      "description": "Server-managed unverified payment claims queued for manual admin TrxID verification."
+    },
+    "/walletTransactions/{txId}": {
+      "schema": { "$ref": "#/entities/WalletTransaction" },
+      "description": "Immutable customer wallet credit/debit ledger."
     }
   }
 }

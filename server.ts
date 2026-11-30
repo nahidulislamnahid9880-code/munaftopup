@@ -21,6 +21,7 @@ import {
 } from './server-telegram-admin.ts';
 import {
   DEFAULT_COMMERCE_SETTINGS,
+  buildWalletTransactionDoc,
   findUnusedVoucherPinRef,
   generateUniPinRedeemCode,
   isAutoGenerateVoucherEnabled,
@@ -1045,6 +1046,7 @@ export interface CustomerOrderEmailPayload {
   productName: string;
   packageName: string;
   playerUid?: string;
+  playerName?: string;
   serverId?: string;
   totalAmount?: number | string;
   paymentMethodName?: string;
@@ -1145,6 +1147,7 @@ async function sendCustomerOrderEmail(
     {label: 'Product', value: params.productName || '—'},
     {label: 'Package', value: params.packageName || '—'},
     ...(params.playerUid ? [{label: 'Player UID', value: params.playerUid}] : []),
+    ...(params.playerName ? [{label: 'Player Name', value: params.playerName}] : []),
     ...(params.serverId && params.serverId !== 'N/A' ? [{label: 'Server ID', value: params.serverId}] : []),
     {label: 'Amount', value: amountDisplay},
     ...(params.paymentMethodName ? [{label: 'Payment Method', value: params.paymentMethodName}] : []),
@@ -1993,6 +1996,7 @@ export interface OrderStatusTelegramPayload {
   productName: string;
   packageName: string;
   playerUid?: string;
+  playerName?: string;
   totalAmount?: number;
   paymentMethodName?: string;
   trxId?: string;
@@ -2061,6 +2065,9 @@ export async function sendTelegramOrderStatusUpdate(
 
   if (params.playerUid) {
     lines.push(`• Player UID: ${params.playerUid}`);
+  }
+  if (params.playerName) {
+    lines.push(`• Player Name: ${params.playerName}`);
   }
   if (params.paymentMethodName) {
     lines.push(`• পেমেন্ট মাধ্যম: ${params.paymentMethodName}`);
@@ -4522,6 +4529,7 @@ async function startServer(): Promise<void> {
 
     if (type === 'order') {
       const orderNumber = safeStr(details.orderNumber, 40);
+      const playerName = safeStr(details.playerName || details.playerIgn, 80);
       eventKey = orderNumber ? `order:${orderNumber}` : '';
       subject = `New Order ${orderNumber || ''} — ${safeStr(details.productName, 80)}`;
       rows = [
@@ -4530,6 +4538,7 @@ async function startServer(): Promise<void> {
         {label: 'Package', value: safeStr(details.packageName, 120) || '—'},
         {label: 'Amount', value: safeStr(details.amount, 40) || '—'},
         {label: 'Player UID', value: safeStr(details.playerUid, 80) || '—'},
+        ...(playerName ? [{label: 'Player Name', value: playerName}] : []),
         {label: 'Server ID', value: safeStr(details.serverId, 80) || 'N/A'},
         {label: 'Payment Method', value: safeStr(details.paymentMethod, 60) || '—'},
         {label: 'TrxID', value: safeStr(details.trxId, 64) || '—'},
@@ -4541,7 +4550,7 @@ async function startServer(): Promise<void> {
       telegramAdminAlertText = [
         `🛒 New Website Order: ${orderNumber || '—'}`,
         `🎮 ${safeStr(details.productName, 120)} · ${safeStr(details.packageName, 120)}`,
-        `🆔 UID: ${safeStr(details.playerUid, 80) || '—'} | 💰 ${safeStr(details.amount, 40)}`,
+        `🆔 UID: ${safeStr(details.playerUid, 80) || '—'}${playerName ? ` (${playerName})` : ''} | 💰 ${safeStr(details.amount, 40)}`,
         `💳 ${safeStr(details.paymentMethod, 60)} | TrxID: ${safeStr(details.trxId, 64)}`,
         `👤 ${safeStr(details.customerName, 100)} (${req.firebaseAuthEmail || safeStr(details.customerEmail, 160) || '—'})`,
       ].join('\n');
@@ -4622,6 +4631,7 @@ async function startServer(): Promise<void> {
           productName: safeStr(details.productName, 120) || 'Top-up',
           packageName: safeStr(details.packageName, 120) || 'Package',
           playerUid: safeStr(details.playerUid, 80),
+          playerName: safeStr(details.playerName || details.playerIgn, 80) || undefined,
           serverId: safeStr(details.serverId, 80),
           totalAmount: safeStr(details.amount, 40),
           paymentMethodName: paymentMethodStr,
@@ -5074,6 +5084,7 @@ async function startServer(): Promise<void> {
     const body = (req.body || {}) as Partial<OrderStatusTelegramPayload> & {
       customerEmail?: string;
       customerName?: string;
+      playerIgn?: string;
       serverId?: string;
     };
     const orderNumber = String(body.orderNumber || '').trim().slice(0, 32);
@@ -5101,6 +5112,9 @@ async function startServer(): Promise<void> {
     const cleanCustomerEmail = body.customerEmail ? String(body.customerEmail).trim().slice(0, 160) : undefined;
     const cleanCustomerName = body.customerName ? String(body.customerName).trim().slice(0, 100) : undefined;
     const cleanPlayerUid = body.playerUid ? String(body.playerUid).trim().slice(0, 80) : undefined;
+    const cleanPlayerName = (body.playerName || body.playerIgn)
+      ? String(body.playerName || body.playerIgn).trim().slice(0, 80)
+      : undefined;
     const cleanServerId = body.serverId ? String(body.serverId).trim().slice(0, 80) : undefined;
     const cleanPaymentMethod = body.paymentMethodName
       ? String(body.paymentMethodName).trim().slice(0, 60)
@@ -5118,6 +5132,7 @@ async function startServer(): Promise<void> {
         productName,
         packageName,
         playerUid: cleanPlayerUid,
+        playerName: cleanPlayerName,
         totalAmount: cleanAmount,
         paymentMethodName: cleanPaymentMethod,
         trxId: cleanTrxId,
@@ -5135,6 +5150,7 @@ async function startServer(): Promise<void> {
         productName,
         packageName,
         playerUid: cleanPlayerUid,
+        playerName: cleanPlayerName,
         serverId: cleanServerId,
         totalAmount: cleanAmount,
         paymentMethodName: cleanPaymentMethod,
@@ -5723,6 +5739,94 @@ async function startServer(): Promise<void> {
     res.json({logs: store.serverLogs});
   });
 
+  // Free Fire Player UID Name Checker Proxy (UTF-8 & mixed-content safe)
+  app.get('/api/check-uid/:uid', async (req: Request, res: Response) => {
+    const rawUid = String(req.params.uid || '').trim();
+    const cleanUid = rawUid.replace(/\s+/g, '').slice(0, 40);
+    if (!cleanUid || !/^[a-zA-Z0-9_-]{4,32}$/.test(cleanUid)) {
+      res.json({
+        success: false,
+        message: 'সঠিক UID পাওয়া যায়নি, দয়া করে আবার চেক করুন',
+      });
+      return;
+    }
+
+    const targetUrl = `http://web.onlineproject.shop/idname.php?uid=${encodeURIComponent(cleanUid)}`;
+    try {
+      const upstream = await fetch(targetUrl, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
+          'Accept-Charset': 'utf-8',
+          'User-Agent': 'MunaftopupUIDChecker/1.0',
+        },
+        signal: AbortSignal.timeout(6000),
+      });
+
+      if (!upstream.ok) {
+        res.json({
+          success: false,
+          unreachable: true,
+          message: 'নাম লোড হয়নি, তবে সঠিক UID দিলে টপ-আপ হয়ে যাবে',
+        });
+        return;
+      }
+
+      const rawText = await upstream.text();
+      const cleanText = rawText.replace(/^\uFEFF/, '').trim();
+      let parsed: {status?: unknown; uid?: unknown; username?: unknown} | null = null;
+      try {
+        parsed = JSON.parse(cleanText) as {status?: unknown; uid?: unknown; username?: unknown};
+      } catch {
+        res.json({
+          success: false,
+          unreachable: true,
+          message: 'নাম লোড হয়নি, তবে সঠিক UID দিলে টপ-আপ হয়ে যাবে',
+        });
+        return;
+      }
+
+      const username = typeof parsed?.username === 'string' ? parsed.username : '';
+      if (parsed && parsed.status !== false && username.trim().length > 0) {
+        const resolvedUid = String(parsed.uid || cleanUid);
+        if (adminDb) {
+          void adminDb
+            .collection('playerUidCache')
+            .doc(`freefire_${cleanUid}`)
+            .set(
+              {
+                uid: resolvedUid,
+                game: 'freefire',
+                serverId: '',
+                ign: username.slice(0, 80),
+                region: '',
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              {merge: true},
+            )
+            .catch(() => null);
+        }
+        res.json({
+          success: true,
+          uid: resolvedUid,
+          username,
+        });
+        return;
+      }
+
+      res.json({
+        success: false,
+        message: 'সঠিক UID পাওয়া যায়নি, দয়া করে আবার চেক করুন',
+      });
+    } catch {
+      res.json({
+        success: false,
+        unreachable: true,
+        message: 'নাম লোড হয়নি, তবে সঠিক UID দিলে টপ-আপ হয়ে যাবে',
+      });
+    }
+  });
+
   // Advanced Commerce Routes (Coupons, Flash Sales, VIP Tiers, Vault PINs, Fraud Guard, Loyalty/Referrals, Gateway, Auto-Verified Orders & Deposits)
   registerCommerceRoutes(app, getCommerceDeps());
   // Advanced Features Routes (IGN Checker, Customer Reviews & 100-Review Seeder, Web Push, Reseller API v1, Reports & CSV)
@@ -5881,12 +5985,32 @@ async function expireStalePendingOrders(manualTrigger = false): Promise<void> {
           // Execute ALL transaction writes after all reads
           let refundedAmount = 0;
           if (custRef && custSnap?.exists) {
-            const curBal = Number((custSnap.data() as {walletBalance?: number}).walletBalance || 0);
+            const custData = custSnap.data() as {walletBalance?: number; email?: string; supportPin?: string};
+            const curBal = Number(custData.walletBalance || 0);
             const nextBal = Number((curBal + totalAmount).toFixed(2));
             tx.update(custRef, {
               walletBalance: nextBal,
               updatedAt: now,
             });
+            const wtxId = `wtx_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+            tx.set(
+              adminDb!.collection('walletTransactions').doc(wtxId),
+              buildWalletTransactionDoc({
+                id: wtxId,
+                customerUid,
+                customerEmail: String(fresh.customerEmail || custData.email || ''),
+                supportPin: String(custData.supportPin || ''),
+                type: 'credit',
+                source: 'order_refund',
+                amount: totalAmount,
+                balanceBefore: curBal,
+                balanceAfter: nextBal,
+                reason: `Auto-refund for expired order ${freshOrderNumber || orderId}`,
+                referenceId: freshOrderNumber || orderId,
+                actorEmail: 'order_expiry_cron',
+                createdAt: now,
+              }),
+            );
             refundedAmount = totalAmount;
           }
 
@@ -6057,6 +6181,7 @@ function startFirestoreAdminEmailWatcher(): void {
         const orderNumber = String(d.orderNumber || change.doc.id).trim();
         if (!orderNumber || !markNotificationEventSent(`order:${orderNumber}`)) continue;
 
+        const watcherPlayerName = String(d.playerName || d.playerIgn || '').trim();
         void sendAdminNotificationEmail(
           `New Order ${orderNumber} — ${String(d.productName || 'Top-up').slice(0, 80)}`,
           [
@@ -6065,6 +6190,7 @@ function startFirestoreAdminEmailWatcher(): void {
             {label: 'Package', value: String(d.packageName || '—')},
             {label: 'Amount', value: `৳${Number(d.totalAmount || 0)}`},
             {label: 'Player UID', value: String(d.playerUid || '—')},
+            ...(watcherPlayerName ? [{label: 'Player Name', value: watcherPlayerName}] : []),
             {label: 'Server ID', value: String(d.serverId || 'N/A')},
             {label: 'Payment Method', value: String(d.paymentMethodName || '—')},
             {label: 'TrxID', value: String(d.trxId || '—')},
@@ -6091,6 +6217,7 @@ function startFirestoreAdminEmailWatcher(): void {
             productName: String(d.productName || 'Top-up'),
             packageName: String(d.packageName || 'Package'),
             playerUid: String(d.playerUid || ''),
+            playerName: watcherPlayerName || undefined,
             serverId: String(d.serverId || ''),
             totalAmount: Number(d.totalAmount || 0),
             paymentMethodName: String(d.paymentMethodName || ''),

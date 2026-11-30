@@ -11,7 +11,6 @@ import {
   Gift,
   KeyRound,
   Loader2,
-  ShieldAlert,
   ShieldCheck,
   Tag,
   UserCheck,
@@ -32,6 +31,7 @@ import type {Order} from '../../types';
 import {PackageVisual} from '../../components/PackageTypeIcon';
 import {PaymentMethodLogo} from '../../components/PaymentMethodLogo';
 import {OrderReceiptModal} from '../../components/store/OrderReceiptModal';
+import {PlayerNameBox} from '../../components/store/PlayerNameBox';
 import {StoreLayout} from '../../components/store/StoreLayout';
 
 interface AppliedCouponState {
@@ -48,6 +48,14 @@ interface ConfirmedOrderResult {
   autoVerified?: boolean;
   voucherCode?: string;
   fraudFlag?: boolean;
+}
+
+interface SubmittedClaimResult {
+  claimId: string;
+  trxId: string;
+  totalAmount: number;
+  paymentMethodName: string;
+  message: string;
 }
 
 export function CheckoutPage() {
@@ -118,8 +126,11 @@ export function CheckoutPage() {
   const [submitting, setSubmitting] = useState(false);
   const [gatewayRedirecting, setGatewayRedirecting] = useState(false);
   const [error, setError] = useState('');
+  const [insufficientWalletPrompt, setInsufficientWalletPrompt] = useState(false);
+  const [unverifiedClaimPrompt, setUnverifiedClaimPrompt] = useState(false);
   const [duplicateOrderWarning, setDuplicateOrderWarning] = useState<string | null>(null);
   const [confirmedResult, setConfirmedResult] = useState<ConfirmedOrderResult | null>(null);
+  const [submittedClaimResult, setSubmittedClaimResult] = useState<SubmittedClaimResult | null>(null);
   const [showReceiptModal, setShowReceiptModal] = useState(false);
 
   const [verifiedIgn, setVerifiedIgn] = useState(initialIgn);
@@ -162,8 +173,52 @@ export function CheckoutPage() {
       setIgnMessage('');
       return;
     }
+
+    const formatErr = validatePlayerUidForProduct(product.name, clean);
+    if (formatErr) {
+      setVerifiedIgn('');
+      setIgnRegion('');
+      setIgnStatus('invalid');
+      setIgnMessage(formatErr);
+      if (showToastOnError) toast.error(formatErr);
+      return;
+    }
+
+    const isFreeFireUidProduct = !/pubg|bgmi|mlbb|mobile legends/i.test(product.name);
     setIgnStatus('checking');
     try {
+      if (isFreeFireUidProduct) {
+        const res = await fetch(`/api/check-uid/${encodeURIComponent(clean)}`);
+        const data = (await res.json().catch(() => ({}))) as {
+          success?: boolean;
+          unreachable?: boolean;
+          uid?: string;
+          username?: string;
+          message?: string;
+        };
+        if (data.success && data.username) {
+          setVerifiedIgn(data.username);
+          setIgnRegion('');
+          setIgnStatus('verified');
+          setIgnMessage(data.username);
+          return;
+        }
+        if (data.unreachable) {
+          setVerifiedIgn('');
+          setIgnRegion('');
+          setIgnStatus('fallback');
+          setIgnMessage(data.message || 'নাম লোড হয়নি, তবে সঠিক UID দিলে টপ-আপ হয়ে যাবে');
+          return;
+        }
+        const invalidMsg = data.message || 'সঠিক UID পাওয়া যায়নি, দয়া করে আবার চেক করুন';
+        setVerifiedIgn('');
+        setIgnRegion('');
+        setIgnStatus('invalid');
+        setIgnMessage(invalidMsg);
+        if (showToastOnError) toast.error(invalidMsg);
+        return;
+      }
+
       const qs = new URLSearchParams({
         uid: clean,
         productName: product.name,
@@ -181,23 +236,26 @@ export function CheckoutPage() {
         setVerifiedIgn('');
         setIgnRegion('');
         setIgnStatus('invalid');
-        setIgnMessage(data.message || 'Invalid Player UID format.');
-        if (showToastOnError) toast.error(data.message || 'Invalid Player UID format.');
+        setIgnMessage(data.message || 'সঠিক UID পাওয়া যায়নি, দয়া করে আবার চেক করুন');
+        if (showToastOnError) toast.error(data.message || 'সঠিক UID পাওয়া যায়নি, দয়া করে আবার চেক করুন');
         return;
       }
       if (data.verified && data.ign) {
         setVerifiedIgn(data.ign);
         setIgnRegion(data.region || '');
         setIgnStatus('verified');
-        setIgnMessage(data.message || `Player IGN: ${data.ign}`);
+        setIgnMessage(data.ign);
       } else {
         setVerifiedIgn('');
         setIgnRegion('');
         setIgnStatus('fallback');
-        setIgnMessage(data.message || 'UID format looks valid.');
+        setIgnMessage('নাম লোড হয়নি, তবে সঠিক UID দিলে টপ-আপ হয়ে যাবে');
       }
     } catch {
-      setIgnStatus('idle');
+      setVerifiedIgn('');
+      setIgnRegion('');
+      setIgnStatus('fallback');
+      setIgnMessage('নাম লোড হয়নি, তবে সঠিক UID দিলে টপ-আপ হয়ে যাবে');
     }
   };
 
@@ -285,8 +343,13 @@ export function CheckoutPage() {
     }
   };
 
-  const submitOrderEnhanced = async (confirmDuplicate: boolean) => {
+  const submitOrderEnhanced = async (
+    confirmDuplicate: boolean,
+    submitClaimIfUnverified = false,
+  ) => {
     setError('');
+    setInsufficientWalletPrompt(false);
+    setUnverifiedClaimPrompt(false);
 
     if (!firebaseUser) {
       failValidation('Please sign in with Google above to submit and track your order.');
@@ -328,7 +391,8 @@ export function CheckoutPage() {
 
     if (paymentMode === 'wallet') {
       if (finalTotal <= 0 || walletBalance < finalTotal) {
-        failValidation('Insufficient Wallet Balance. Add money or use bKash / Nagad.');
+        setInsufficientWalletPrompt(true);
+        failValidation('অপর্যাপ্ত ব্যালেন্স! অনুগ্রহ করে আগে টাকা অ্যাড করুন।');
         return;
       }
     } else {
@@ -355,7 +419,7 @@ export function CheckoutPage() {
           productId: product.id,
           packageId: selectedPackage.id,
           playerUid: playerUid.trim(),
-          ...(verifiedIgn ? {playerIgn: verifiedIgn} : {}),
+          ...(verifiedIgn ? {playerName: verifiedIgn, playerIgn: verifiedIgn} : {}),
           serverId: serverId.trim() || 'N/A',
           customerName: customerName.trim(),
           customerPhone: effectivePhone,
@@ -365,12 +429,17 @@ export function CheckoutPage() {
           trxId: paymentMode === 'wallet' ? '' : trxId.trim().toUpperCase(),
           couponCode: appliedCoupon?.code || '',
           confirmDuplicate,
+          submitClaimIfUnverified,
         }),
       });
 
       const payload = (await res.json()) as {
         ok?: boolean;
         code?: string;
+        canSubmitClaim?: boolean;
+        claimSubmitted?: boolean;
+        claimId?: string;
+        message?: string;
         existingOrderNumber?: string;
         error?: string;
         orderNumber?: string;
@@ -384,6 +453,37 @@ export function CheckoutPage() {
 
       if (res.status === 409 && payload.code === 'DUPLICATE_PENDING_ORDER') {
         setDuplicateOrderWarning(payload.existingOrderNumber || 'recent order');
+        return;
+      }
+
+      if (payload.code === 'INSUFFICIENT_WALLET_BALANCE') {
+        setInsufficientWalletPrompt(true);
+        failValidation(payload.error || 'অপর্যাপ্ত ব্যালেন্স! অনুগ্রহ করে আগে টাকা অ্যাড করুন।');
+        return;
+      }
+
+      if (payload.code === 'PAYMENT_NOT_VERIFIED') {
+        setUnverifiedClaimPrompt(Boolean(payload.canSubmitClaim));
+        failValidation(
+          payload.error ||
+            'পেমেন্ট পাওয়া যায়নি অথবা TrxID ভুল! আগে নির্ধারিত নাম্বারে টাকা পাঠিয়ে সঠিক TrxID দিন।',
+        );
+        return;
+      }
+
+      if (res.ok && payload.claimSubmitted && payload.claimId) {
+        setDuplicateOrderWarning(null);
+        setUnverifiedClaimPrompt(false);
+        toast.info('আপনার পেমেন্ট ক্লেইমটি অ্যাডমিন ভেরিফিকেশনের জন্য পাঠানো হয়েছে।');
+        setSubmittedClaimResult({
+          claimId: payload.claimId,
+          trxId: trxId.trim().toUpperCase(),
+          totalAmount: finalTotal,
+          paymentMethodName: selectedMethod?.name || 'Mobile Banking',
+          message:
+            payload.message ||
+            'আপনার পেমেন্ট ক্লেইমটি ম্যানুয়াল ভেরিফিকেশনের জন্য পাঠানো হয়েছে। অ্যাডমিন যাচাই করার সাথে সাথেই অর্ডারটি তৈরি ও প্রসেস হবে।',
+        });
         return;
       }
 
@@ -415,7 +515,7 @@ export function CheckoutPage() {
 
   const handleSubmitOrder = async (e: React.FormEvent) => {
     e.preventDefault();
-    await submitOrderEnhanced(false);
+    await submitOrderEnhanced(false, false);
   };
 
   const handleMerchantGatewayPay = async () => {
@@ -457,7 +557,7 @@ export function CheckoutPage() {
           productId: product.id,
           packageId: selectedPackage.id,
           playerUid: product.requiresUid ? playerUid.trim() : 'N/A',
-          ...(verifiedIgn ? {playerIgn: verifiedIgn} : {}),
+          ...(verifiedIgn ? {playerName: verifiedIgn, playerIgn: verifiedIgn} : {}),
           serverId: serverId.trim() || 'N/A',
           amount: finalTotal,
           customerName: customerName.trim() || customerProfile?.displayName || firebaseUser.displayName || 'Customer',
@@ -476,6 +576,63 @@ export function CheckoutPage() {
       setGatewayRedirecting(false);
     }
   };
+
+  if (submittedClaimResult) {
+    return (
+      <StoreLayout>
+        <div className="max-w-xl mx-auto px-4 sm:px-6 py-12">
+          <div className="rounded-2xl bg-white dark:bg-slate-900 border-[1.5px] border-amber-300/90 dark:border-amber-700/70 p-7 text-center space-y-5 shadow-[0_8px_24px_-6px_rgba(15,23,42,0.06)] dark:shadow-none">
+            <div className="w-14 h-14 rounded-full bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-700 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto">
+              <AlertTriangle className="w-8 h-8" />
+            </div>
+            <div className="space-y-1.5">
+              <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white font-display">
+                Claim Submitted for Admin Verification
+              </h1>
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                {submittedClaimResult.message}
+              </p>
+            </div>
+            <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border-[1.5px] border-slate-200/95 dark:border-slate-800 p-4 space-y-1.5 text-sm">
+              <span className="text-xs text-slate-500 dark:text-slate-400 block">
+                Verification Claim Reference
+              </span>
+              <p className="text-lg font-bold font-mono text-slate-900 dark:text-white">
+                {submittedClaimResult.claimId}
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                {submittedClaimResult.paymentMethodName} · TrxID:{' '}
+                <span className="font-mono font-bold">{submittedClaimResult.trxId}</span> ·{' '}
+                <span className="font-bold text-cyan-600 dark:text-cyan-400">
+                  {formatCurrency(submittedClaimResult.totalAmount)}
+                </span>
+              </p>
+              {customerProfile?.supportPin && (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 pt-1">
+                  Your Support PIN:{' '}
+                  <span className="font-mono font-bold text-slate-800 dark:text-slate-200">
+                    {customerProfile.supportPin}
+                  </span>
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-3 justify-center pt-1">
+              <Link
+                to="/account"
+                className="px-5 py-2.5 rounded-xl bg-slate-900 dark:bg-cyan-600 hover:bg-slate-800 dark:hover:bg-cyan-500 text-white text-sm font-semibold transition-colors">
+                My Account
+              </Link>
+              <Link
+                to="/"
+                className="px-5 py-2.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 text-sm font-semibold transition-colors">
+                Back to Home
+              </Link>
+            </div>
+          </div>
+        </div>
+      </StoreLayout>
+    );
+  }
 
   if (confirmedResult) {
     const receiptOrderObj: Order = {
@@ -499,6 +656,7 @@ export function CheckoutPage() {
       flashSaleDiscount: pricing.flashSaleDiscount,
       appliedTier: pricing.appliedTier,
       playerUid: product?.requiresUid === false ? 'N/A' : playerUid.trim(),
+      playerName: verifiedIgn || undefined,
       playerIgn: verifiedIgn || undefined,
       serverId: product?.requiresServerId ? serverId.trim() || 'N/A' : 'N/A',
       paymentType: paymentMode,
@@ -663,49 +821,37 @@ export function CheckoutPage() {
               </h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 {product.requiresUid && (
-                  <div>
+                  <div className={product.requiresServerId ? '' : 'sm:col-span-2'}>
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                       {product.uidLabel || 'Player UID'} *
                     </label>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                       <input
                         type="text"
                         required
                         value={playerUid}
                         onChange={(e) => setPlayerUid(e.target.value)}
-                        className="flex-1 px-3.5 py-2.5 text-sm font-mono rounded-xl border-[1.5px] border-slate-300 dark:border-slate-700 hover:border-slate-400 bg-white dark:bg-slate-950 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-cyan-500/25 focus:border-cyan-500 transition-colors"
+                        className="flex-1 min-w-0 px-3.5 py-2.5 text-sm font-mono rounded-xl border-[1.5px] border-slate-300 dark:border-slate-700 hover:border-slate-400 bg-white dark:bg-slate-950 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-cyan-500/25 focus:border-cyan-500 transition-colors"
                       />
                       <button
                         type="button"
                         disabled={ignStatus === 'checking' || playerUid.trim().length < 4}
                         onClick={() => void runIgnLookup(playerUid, true)}
-                        className="px-3 py-2.5 rounded-xl bg-slate-900 dark:bg-cyan-600 hover:bg-slate-800 dark:hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-bold whitespace-nowrap cursor-pointer inline-flex items-center gap-1 transition-colors">
+                        className="px-3.5 py-2.5 rounded-xl bg-slate-900 dark:bg-cyan-600 hover:bg-slate-800 dark:hover:bg-cyan-500 disabled:opacity-50 text-white text-xs font-bold whitespace-nowrap cursor-pointer inline-flex items-center justify-center gap-1.5 transition-colors shrink-0">
                         {ignStatus === 'checking' ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
                         ) : (
                           <UserCheck className="w-3.5 h-3.5" />
                         )}
-                        <span>Check</span>
+                        <span>Check Name (নাম চেক করুন)</span>
                       </button>
                     </div>
-                    {ignStatus === 'checking' && (
-                      <p className="text-[11px] text-cyan-600 dark:text-cyan-400 mt-1 flex items-center gap-1">
-                        <Loader2 className="w-3 h-3 animate-spin" /> Verifying player name...
-                      </p>
-                    )}
-                    {ignStatus === 'verified' && verifiedIgn && (
-                      <div className="mt-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs font-bold text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5">
-                          <UserCheck className="w-3.5 h-3.5 shrink-0" /> IGN: {verifiedIgn}
-                        </span>
-                        {ignRegion && <span className="font-mono text-[10px]">{ignRegion}</span>}
-                      </div>
-                    )}
-                    {ignStatus === 'invalid' && ignMessage && (
-                      <p className="text-[11px] text-rose-600 dark:text-rose-400 mt-1 flex items-center gap-1 font-semibold">
-                        <ShieldAlert className="w-3.5 h-3.5 shrink-0" /> {ignMessage}
-                      </p>
-                    )}
+                    <PlayerNameBox
+                      status={ignStatus}
+                      playerName={verifiedIgn}
+                      region={ignRegion}
+                      message={ignMessage}
+                    />
                   </div>
                 )}
                 {product.requiresServerId && (
@@ -722,7 +868,7 @@ export function CheckoutPage() {
                     />
                   </div>
                 )}
-                <div className={product.requiresUid && product.requiresServerId ? 'sm:col-span-2' : ''}>
+                <div className={product.requiresUid ? 'sm:col-span-2' : ''}>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     {t('checkout.fullName')} *
                   </label>
@@ -965,9 +1111,35 @@ export function CheckoutPage() {
             </div>
 
             {error && (
-              <div className="rounded-xl bg-red-50 dark:bg-red-950/40 border-[1.5px] border-red-200 dark:border-red-800 p-4 flex items-start gap-2.5 text-sm text-red-700 dark:text-red-300">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{error}</span>
+              <div className="rounded-xl bg-red-50 dark:bg-red-950/40 border-[1.5px] border-red-200 dark:border-red-800 p-4 space-y-3 text-sm text-red-700 dark:text-red-300">
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{error}</span>
+                </div>
+                {insufficientWalletPrompt && (
+                  <div className="pl-6">
+                    <Link
+                      to="/add-money"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-700 text-white text-xs font-bold">
+                      + টাকা অ্যাড করুন (Add Money)
+                    </Link>
+                  </div>
+                )}
+                {unverifiedClaimPrompt && paymentMode === 'manual' && (
+                  <div className="pl-6 space-y-1.5">
+                    <p className="text-xs text-slate-600 dark:text-slate-400">
+                      SMS আসতে দেরি হলে বা টাকা পাঠানোর পরও ভেরিফাই না হলে অ্যাডমিন রিভিউয়ের জন্য পাঠাতে পারেন:
+                    </p>
+                    <button
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => void submitOrderEnhanced(false, true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer">
+                      {submitting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                      আমি টাকা পাঠিয়েছি — ম্যানুয়াল ভেরিফিকেশনের জন্য পাঠান
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>

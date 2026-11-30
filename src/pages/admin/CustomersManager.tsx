@@ -1,13 +1,15 @@
-import React, {useEffect, useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
-  Award,
-  Ban,
+  AlertTriangle,
   CheckCircle2,
   Eye,
+  KeyRound,
   MessageSquare,
-  Save,
+  Search,
   Send,
+  ShieldAlert,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import {
@@ -18,7 +20,6 @@ import {
   query,
   serverTimestamp,
   updateDoc,
-  writeBatch,
 } from 'firebase/firestore';
 import {useAuth} from '../../contexts/AuthContext';
 import {
@@ -26,40 +27,41 @@ import {
   db,
   formatCurrency,
   handleFirestoreError,
-  timestampToMillis,
 } from '../../lib/firebase';
-import type {CustomerProfile, CustomerTier, Order, SupportTicket} from '../../types';
+import type {
+  CustomerProfile,
+  Order,
+  SupportTicket,
+  UnverifiedPayment,
+  WalletTopup,
+} from '../../types';
 import {AdminLayout} from '../../components/admin/AdminLayout';
+import {CustomerProfileModal} from '../../components/admin/CustomerProfileModal';
+import {UnverifiedTrxQueue} from '../../components/admin/UnverifiedTrxQueue';
 
 export function CustomersManager() {
   const {adminUser, firebaseUser, adminFetch} = useAuth();
-  const canEdit = adminUser?.role === 'super_admin' || adminUser?.permissions.customers;
+  const canEditCustomer =
+    adminUser?.role === 'super_admin' || Boolean(adminUser?.permissions.customers);
+  const canAccess =
+    canEditCustomer || Boolean(adminUser?.permissions.payments);
 
-  const [tab, setTab] = useState<'customers' | 'tickets'>('customers');
+  const [tab, setTab] = useState<'customers' | 'unverified' | 'tickets'>('customers');
   const [customers, setCustomers] = useState<CustomerProfile[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
+  const [walletTopups, setWalletTopups] = useState<WalletTopup[]>([]);
+  const [unverifiedPayments, setUnverifiedPayments] = useState<UnverifiedPayment[]>([]);
 
+  const [searchQuery, setSearchQuery] = useState('');
   const [selectedCustomer, setSelectedCustomer] = useState<CustomerProfile | null>(null);
-  const [suspendReason, setSuspendReason] = useState('');
-  const [editTier, setEditTier] = useState<CustomerTier>('regular');
-  const [editTierLocked, setEditTierLocked] = useState(false);
-  const [editLoyaltyPoints, setEditLoyaltyPoints] = useState('0');
-  const [savingTier, setSavingTier] = useState(false);
-  const [tierMessage, setTierMessage] = useState('');
   const [replyTarget, setReplyTarget] = useState<SupportTicket | null>(null);
   const [replyText, setReplyText] = useState('');
 
-  useEffect(() => {
-    if (!selectedCustomer) return;
-    setEditTier((selectedCustomer.tier as CustomerTier) || 'regular');
-    setEditTierLocked(Boolean(selectedCustomer.tierLocked));
-    setEditLoyaltyPoints(String(selectedCustomer.loyaltyPoints ?? 0));
-    setTierMessage('');
-  }, [selectedCustomer?.uid]);
+  const backfillTriggeredRef = useRef(false);
 
   useEffect(() => {
-    if (!firebaseUser || !canEdit) return;
+    if (!firebaseUser || !canAccess) return;
     const unsubCust = onSnapshot(
       collection(db, 'customers'),
       (snap) => {
@@ -79,19 +81,51 @@ export function CustomersManager() {
       (snap) => setTickets(snap.docs.map((d) => d.data() as SupportTicket)),
       (err) => handleFirestoreError(err, OperationType.LIST, 'tickets'),
     );
+    const unsubTopups = onSnapshot(
+      query(collection(db, 'walletTopups'), orderBy('createdAt', 'desc')),
+      (snap) => setWalletTopups(snap.docs.map((d) => d.data() as WalletTopup)),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'walletTopups'),
+    );
+    const unsubClaims = onSnapshot(
+      query(collection(db, 'unverifiedPayments'), orderBy('createdAt', 'desc')),
+      (snap) => setUnverifiedPayments(snap.docs.map((d) => d.data() as UnverifiedPayment)),
+      (err) => handleFirestoreError(err, OperationType.LIST, 'unverifiedPayments'),
+    );
 
     return () => {
       unsubCust();
       unsubOrders();
       unsubTickets();
+      unsubTopups();
+      unsubClaims();
     };
-  }, [firebaseUser, canEdit]);
+  }, [firebaseUser, canAccess]);
+
+  // Auto-backfill missing 6-digit Support PINs for existing customers
+  useEffect(() => {
+    if (!canAccess || backfillTriggeredRef.current || customers.length === 0) return;
+    const hasMissingPin = customers.some((c) => !c.supportPin || !/^\d{6}$/.test(c.supportPin));
+    if (!hasMissingPin) return;
+    backfillTriggeredRef.current = true;
+    void adminFetch('/api/admin/customers/backfill-pins', {method: 'POST'}).catch(() => {
+      backfillTriggeredRef.current = false;
+    });
+  }, [customers, canAccess, adminFetch]);
+
+  const customersByUid = useMemo(() => {
+    const map = new Map<string, CustomerProfile>();
+    for (const c of customers) {
+      map.set(c.uid, c);
+    }
+    return map;
+  }, [customers]);
 
   const customerStats = useMemo(() => {
-    const map = new Map<string, {count: number; spent: number}>();
+    const map = new Map<string, {count: number; completed: number; spent: number}>();
     for (const o of orders) {
-      const prev = map.get(o.customerUid) || {count: 0, spent: 0};
+      const prev = map.get(o.customerUid) || {count: 0, completed: 0, spent: 0};
       prev.count += 1;
+      if (o.orderStatus === 'completed') prev.completed += 1;
       if (o.orderStatus !== 'cancelled' && o.orderStatus !== 'expired' && o.paymentStatus !== 'rejected') {
         prev.spent += Number(o.totalAmount || 0);
       }
@@ -100,73 +134,45 @@ export function CustomersManager() {
     return map;
   }, [orders]);
 
-  const handleToggleSuspend = async (cust: CustomerProfile, suspend: boolean) => {
-    if (!adminUser || !canEdit) return;
-    try {
-      const now = serverTimestamp();
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'customers', cust.uid), {
-        suspended: suspend,
-        suspendedReason: suspend ? (suspendReason.trim() || 'Suspended by administrator') : '',
-        updatedAt: now,
-      });
-      const logId = `log_${Date.now()}`;
-      batch.set(doc(db, 'auditLogs', logId), {
-        id: logId,
-        actorEmail: adminUser.email,
-        actorRole: adminUser.role,
-        action: suspend ? 'CUSTOMER_SUSPENDED' : 'CUSTOMER_UNBLOCKED',
-        targetType: 'customer',
-        targetId: cust.uid,
-        details: `${cust.email} · ${suspend ? suspendReason || 'Suspended' : 'Unblocked'}`,
-        createdAt: now,
-      });
-      await batch.commit();
-      setSuspendReason('');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `customers/${cust.uid}`);
-    }
-  };
+  const totalActiveWalletBalance = useMemo(
+    () => customers.reduce((sum, c) => sum + Number(c.walletBalance || 0), 0),
+    [customers],
+  );
 
-  const handleSaveTierAndLoyalty = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!adminUser || !canEdit || !selectedCustomer) return;
-    setSavingTier(true);
-    setTierMessage('');
-    try {
-      const nextPoints = Math.max(0, Math.round(Number(editLoyaltyPoints) || 0));
-      const now = serverTimestamp();
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'customers', selectedCustomer.uid), {
-        tier: editTier,
-        tierLocked: editTierLocked,
-        loyaltyPoints: nextPoints,
-        updatedAt: now,
-      });
-      const logId = `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      batch.set(doc(db, 'auditLogs', logId), {
-        id: logId,
-        actorEmail: adminUser.email,
-        actorRole: adminUser.role,
-        action: 'CUSTOMER_TIER_LOYALTY_UPDATED',
-        targetType: 'customer',
-        targetId: selectedCustomer.uid,
-        details: `${selectedCustomer.email} -> tier=${editTier} (locked=${editTierLocked}), loyaltyPoints=${nextPoints}`,
-        createdAt: now,
-      });
-      await batch.commit();
-      setTierMessage('Tier & loyalty points saved.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `customers/${selectedCustomer.uid}`);
-      setTierMessage('Failed to update tier/loyalty.');
-    } finally {
-      setSavingTier(false);
-    }
-  };
+  const totalCompletedOrders = useMemo(
+    () => orders.filter((o) => o.orderStatus === 'completed').length,
+    [orders],
+  );
+
+  const pendingUnverifiedCount = useMemo(
+    () =>
+      unverifiedPayments.filter((c) => c.status === 'pending').length +
+      walletTopups.filter((t) => t.status === 'pending').length,
+    [unverifiedPayments, walletTopups],
+  );
+
+  const filteredCustomers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return customers;
+    return customers.filter((c) => {
+      const pin = (c.supportPin || '').toLowerCase();
+      const name = (c.displayName || '').toLowerCase();
+      const email = (c.email || '').toLowerCase();
+      const phone = (c.phone || '').toLowerCase();
+      const uid = (c.uid || '').toLowerCase();
+      return (
+        pin.includes(q) ||
+        name.includes(q) ||
+        email.includes(q) ||
+        phone.includes(q) ||
+        uid.includes(q)
+      );
+    });
+  }, [customers, searchQuery]);
 
   const handleReplyTicket = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!replyTarget || !adminUser || !canEdit || !replyText.trim()) return;
+    if (!replyTarget || !adminUser || !canEditCustomer || !replyText.trim()) return;
     try {
       const now = serverTimestamp();
       await updateDoc(doc(db, 'tickets', replyTarget.id), {
@@ -201,49 +207,145 @@ export function CustomersManager() {
     }
   };
 
-  if (!canEdit) {
+  if (!canAccess) {
     return (
-      <AdminLayout title="Customers & Support">
+      <AdminLayout title="Customers & Trx">
         <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 text-sm text-red-600">
-          You do not have permission to manage customers.
+          You do not have permission to manage customers or transactions.
         </div>
       </AdminLayout>
     );
   }
 
   return (
-    <AdminLayout title="Customer Management & Support">
+    <AdminLayout title="Customers & Trx (কাস্টমার ও ট্রানজেকশন)">
       <div className="space-y-6">
-        <div className="flex items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-xl w-fit">
+        {/* Top 4 KPI Stat Cards */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-1">
+            <div className="flex items-center justify-between text-xs text-slate-500">
+              <span>Registered Customers</span>
+              <Users className="w-4 h-4 text-blue-600" />
+            </div>
+            <p className="text-2xl font-extrabold font-display text-slate-900 dark:text-white tabular-nums">
+              {customers.length}
+            </p>
+          </div>
+
+          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-1">
+            <div className="flex items-center justify-between text-xs text-slate-500">
+              <span>Active Wallet Balance</span>
+              <Wallet className="w-4 h-4 text-cyan-600" />
+            </div>
+            <p className="text-2xl font-extrabold font-display text-cyan-600 dark:text-cyan-400 tabular-nums">
+              {formatCurrency(totalActiveWalletBalance)}
+            </p>
+          </div>
+
+          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 space-y-1">
+            <div className="flex items-center justify-between text-xs text-slate-500">
+              <span>Completed Orders</span>
+              <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+            </div>
+            <p className="text-2xl font-extrabold font-display text-slate-900 dark:text-white tabular-nums">
+              {totalCompletedOrders}
+            </p>
+          </div>
+
           <button
             type="button"
-            onClick={() => setTab('customers')}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer ${
-              tab === 'customers'
-                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}>
-            <Users className="w-3.5 h-3.5" /> Customers ({customers.length})
+            onClick={() => setTab('unverified')}
+            className="text-left rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-amber-400 p-4 space-y-1 transition-colors cursor-pointer">
+            <div className="flex items-center justify-between text-xs text-slate-500">
+              <span>Pending / Unverified Trx</span>
+              <AlertTriangle
+                className={`w-4 h-4 ${
+                  pendingUnverifiedCount > 0 ? 'text-amber-500' : 'text-slate-400'
+                }`}
+              />
+            </div>
+            <p
+              className={`text-2xl font-extrabold font-display tabular-nums ${
+                pendingUnverifiedCount > 0
+                  ? 'text-amber-600 dark:text-amber-400'
+                  : 'text-slate-900 dark:text-white'
+              }`}>
+              {pendingUnverifiedCount}
+            </p>
           </button>
-          <button
-            type="button"
-            onClick={() => setTab('tickets')}
-            className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer ${
-              tab === 'tickets'
-                ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-400'
-            }`}>
-            <MessageSquare className="w-3.5 h-3.5" /> Support Tickets (
-            {tickets.filter((t) => t.status === 'open').length} open)
-          </button>
+        </div>
+
+        {/* Section Tabs */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-xl w-fit">
+            <button
+              type="button"
+              onClick={() => setTab('customers')}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer ${
+                tab === 'customers'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}>
+              <Users className="w-3.5 h-3.5" /> Customers ({customers.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('unverified')}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer ${
+                tab === 'unverified'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}>
+              <ShieldAlert className="w-3.5 h-3.5" /> Unverified Transactions
+              {pendingUnverifiedCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 text-[10px] font-extrabold tabular-nums">
+                  {pendingUnverifiedCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('tickets')}
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold cursor-pointer ${
+                tab === 'tickets'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}>
+              <MessageSquare className="w-3.5 h-3.5" /> Support Tickets (
+              {tickets.filter((t) => t.status === 'open').length} open)
+            </button>
+          </div>
+
+          {tab === 'customers' && (
+            <div className="relative w-full sm:w-80">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search by Support PIN, Name, Email, or Phone..."
+                className="w-full pl-9 pr-8 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 focus:outline-none focus:ring-2 focus:ring-cyan-500/30 focus:border-cyan-500"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Customers Table */}
         {tab === 'customers' && (
           <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
-            {customers.length === 0 ? (
+            {filteredCustomers.length === 0 ? (
               <div className="p-8 text-center text-sm text-slate-500">
-                No registered customers yet.
+                {customers.length === 0
+                  ? 'No registered customers yet.'
+                  : 'No customers match your Support PIN, name, email, or phone search.'}
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -251,6 +353,7 @@ export function CustomersManager() {
                   <thead className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-xs text-slate-500">
                     <tr>
                       <th className="px-4 py-3 font-medium">Customer</th>
+                      <th className="px-4 py-3 font-medium">Support PIN</th>
                       <th className="px-4 py-3 font-medium">Tier &amp; Points</th>
                       <th className="px-4 py-3 font-medium">Wallet</th>
                       <th className="px-4 py-3 font-medium">Orders</th>
@@ -260,17 +363,23 @@ export function CustomersManager() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {customers.map((c) => {
-                      const st = customerStats.get(c.uid) || {count: 0, spent: 0};
+                    {filteredCustomers.map((c) => {
+                      const st = customerStats.get(c.uid) || {count: 0, completed: 0, spent: 0};
                       const tier = (c.tier || 'regular').toUpperCase();
                       return (
-                        <tr key={c.uid}>
+                        <tr key={c.uid} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
                           <td className="px-4 py-3">
                             <p className="font-semibold">{c.displayName || 'Customer'}</p>
                             <p className="text-xs text-slate-500">{c.email}</p>
-                            {c.referralCode && (
-                              <p className="text-[11px] font-mono text-slate-400">Ref: {c.referralCode}</p>
+                            {c.phone && (
+                              <p className="text-[11px] font-mono text-slate-400">{c.phone}</p>
                             )}
+                          </td>
+                          <td className="px-4 py-3">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-xs font-bold text-slate-800 dark:text-slate-200">
+                              <KeyRound className="w-3 h-3 text-cyan-600" />
+                              {c.supportPin || '••••••'}
+                            </span>
                           </td>
                           <td className="px-4 py-3 text-xs">
                             <span
@@ -290,7 +399,12 @@ export function CustomersManager() {
                           <td className="px-4 py-3 font-semibold text-cyan-600 dark:text-cyan-400 tabular-nums">
                             {formatCurrency(c.walletBalance || 0)}
                           </td>
-                          <td className="px-4 py-3 tabular-nums">{st.count}</td>
+                          <td className="px-4 py-3 tabular-nums text-xs">
+                            <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                              {st.completed}
+                            </span>{' '}
+                            <span className="text-slate-400">/ {st.count}</span>
+                          </td>
                           <td className="px-4 py-3 font-semibold tabular-nums">
                             {formatCurrency(st.spent)}
                           </td>
@@ -305,8 +419,8 @@ export function CustomersManager() {
                             <button
                               type="button"
                               onClick={() => setSelectedCustomer(c)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer">
-                              <Eye className="w-3.5 h-3.5" /> Profile &amp; Orders
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-cyan-500 text-xs font-semibold cursor-pointer">
+                              <Eye className="w-3.5 h-3.5" /> Profile &amp; Wallet
                             </button>
                           </td>
                         </tr>
@@ -317,6 +431,17 @@ export function CustomersManager() {
               </div>
             )}
           </div>
+        )}
+
+        {/* Unverified Transactions Queue */}
+        {tab === 'unverified' && (
+          <UnverifiedTrxQueue
+            unverifiedPayments={unverifiedPayments}
+            walletTopups={walletTopups}
+            customersByUid={customersByUid}
+            adminFetch={adminFetch}
+            onSelectCustomer={(cust) => setSelectedCustomer(cust)}
+          />
         )}
 
         {/* Support Tickets */}
@@ -340,15 +465,17 @@ export function CustomersManager() {
                         <span className="capitalize font-semibold">{t.status}</span>
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setReplyTarget(t);
-                        setReplyText(t.adminReply || '');
-                      }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold cursor-pointer">
-                      <Send className="w-3.5 h-3.5" /> Reply
-                    </button>
+                    {canEditCustomer && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReplyTarget(t);
+                          setReplyText(t.adminReply || '');
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-semibold cursor-pointer">
+                        <Send className="w-3.5 h-3.5" /> Reply
+                      </button>
+                    )}
                   </div>
                   <p className="text-sm text-slate-700 dark:text-slate-300 whitespace-pre-line">
                     {t.message}
@@ -368,161 +495,19 @@ export function CustomersManager() {
         )}
       </div>
 
-      {/* Customer Detail & Suspension Modal */}
-      {selectedCustomer && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-5">
-            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
-              <div>
-                <h2 className="text-lg font-bold font-display">
-                  {selectedCustomer.displayName || 'Customer'}
-                </h2>
-                <p className="text-xs text-slate-500">{selectedCustomer.email}</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedCustomer(null)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold">
-                  Account State:{' '}
-                  {selectedCustomer.suspended ? (
-                    <span className="text-red-600">Suspended</span>
-                  ) : (
-                    <span className="text-emerald-600">Active</span>
-                  )}
-                </span>
-                {selectedCustomer.suspended ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleSuspend(selectedCustomer, false)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-semibold cursor-pointer">
-                    <CheckCircle2 className="w-3.5 h-3.5" /> Unblock Account
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void handleToggleSuspend(selectedCustomer, true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold cursor-pointer">
-                    <Ban className="w-3.5 h-3.5" /> Suspend Account
-                  </button>
-                )}
-              </div>
-              {!selectedCustomer.suspended && (
-                <input
-                  type="text"
-                  value={suspendReason}
-                  onChange={(e) => setSuspendReason(e.target.value)}
-                  placeholder="Optional suspension reason..."
-                  className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
-              )}
-              {selectedCustomer.suspended && selectedCustomer.suspendedReason && (
-                <p className="text-xs text-red-600">Reason: {selectedCustomer.suspendedReason}</p>
-              )}
-            </div>
-
-            <form
-              onSubmit={handleSaveTierAndLoyalty}
-              className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold flex items-center gap-1.5">
-                  <Award className="w-3.5 h-3.5 text-amber-500" /> VIP / Reseller Tier &amp; Loyalty
-                </span>
-                {selectedCustomer.referralCode && (
-                  <span className="text-[11px] font-mono text-slate-500">
-                    Referral Code: {selectedCustomer.referralCode}
-                  </span>
-                )}
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                    Customer Tier
-                  </label>
-                  <select
-                    value={editTier}
-                    onChange={(e) => setEditTier(e.target.value as CustomerTier)}
-                    className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">
-                    <option value="regular">Regular</option>
-                    <option value="vip">VIP</option>
-                    <option value="reseller">Reseller</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                    Loyalty Points
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={editLoyaltyPoints}
-                    onChange={(e) => setEditLoyaltyPoints(e.target.value)}
-                    className="w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                  />
-                </div>
-                <div className="flex items-end">
-                  <label className="flex items-center gap-2 text-xs font-medium cursor-pointer pb-1.5">
-                    <input
-                      type="checkbox"
-                      checked={editTierLocked}
-                      onChange={(e) => setEditTierLocked(e.target.checked)}
-                    />
-                    Lock Tier (Prevent Auto-Downgrade)
-                  </label>
-                </div>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                {tierMessage ? (
-                  <span className="text-xs font-medium text-emerald-600">{tierMessage}</span>
-                ) : (
-                  <span className="text-[11px] text-slate-400">
-                    Lifetime Spend Recorded: {formatCurrency(selectedCustomer.totalSpent || 0)}
-                  </span>
-                )}
-                <button
-                  type="submit"
-                  disabled={savingTier}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50">
-                  <Save className="w-3.5 h-3.5" /> {savingTier ? 'Saving...' : 'Save Tier'}
-                </button>
-              </div>
-            </form>
-
-            <div className="space-y-2">
-              <h3 className="text-sm font-bold">Customer Order History</h3>
-              <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl">
-                {orders
-                  .filter((o) => o.customerUid === selectedCustomer.uid)
-                  .map((o) => (
-                    <div key={o.id} className="p-3 flex items-center justify-between text-xs">
-                      <div>
-                        <span className="font-mono font-semibold">{o.orderNumber}</span> ·{' '}
-                        <span>{o.packageName}</span>
-                        <span className="block text-slate-500">
-                          {new Date(timestampToMillis(o.createdAt)).toLocaleString()}
-                        </span>
-                      </div>
-                      <div className="text-right">
-                        <span className="font-bold tabular-nums block">
-                          {formatCurrency(o.totalAmount)}
-                        </span>
-                        <span className="capitalize text-slate-500">{o.orderStatus}</span>
-                      </div>
-                    </div>
-                  ))}
-                {orders.filter((o) => o.customerUid === selectedCustomer.uid).length === 0 && (
-                  <p className="p-4 text-xs text-slate-500 text-center">No orders found.</p>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
+      {/* Customer Detail, Wallet Adjustment & Ledger Modal */}
+      {selectedCustomer && adminUser && (
+        <CustomerProfileModal
+          customer={selectedCustomer}
+          orders={orders}
+          walletTopups={walletTopups}
+          adminEmail={adminUser.email}
+          adminRole={adminUser.role}
+          canEditCustomer={canEditCustomer}
+          canAdjustWallet={canAccess}
+          onClose={() => setSelectedCustomer(null)}
+          adminFetch={adminFetch}
+        />
       )}
 
       {/* Reply Ticket Modal */}

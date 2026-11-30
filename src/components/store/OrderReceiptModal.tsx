@@ -65,7 +65,7 @@ function buildOrderInvoiceHtml(order: Order, brandName: string): string {
         <tr><td class="label">Product</td><td class="val">${escapeHtml(order.productName)}</td></tr>
         <tr><td class="label">Package</td><td class="val">${escapeHtml(order.packageName)}</td></tr>
         <tr><td class="label">Player UID / Target</td><td class="val">${escapeHtml(order.playerUid)}${order.serverId && order.serverId !== 'N/A' ? ` (${escapeHtml(order.serverId)})` : ''}</td></tr>
-        ${order.playerIgn ? `<tr><td class="label">Player Nickname (IGN)</td><td class="val">${escapeHtml(order.playerIgn)}</td></tr>` : ''}
+        ${order.playerName || order.playerIgn ? `<tr><td class="label">In-Game Name</td><td class="val">${escapeHtml(order.playerName || order.playerIgn || '')}</td></tr>` : ''}
         <tr><td class="label">Customer</td><td class="val">${escapeHtml(order.customerName || order.customerEmail || 'Valued Gamer')}</td></tr>
         <tr><td class="label">Payment Method</td><td class="val">${escapeHtml(order.paymentMethodName)} (${escapeHtml(order.paymentStatus)})</td></tr>
         <tr><td class="label">Transaction ID</td><td class="val">${escapeHtml(order.trxId || 'N/A')}</td></tr>
@@ -219,7 +219,7 @@ export function OrderReceiptModal({order, brandName, onClose}: Props) {
         ['Product', order.productName],
         ['Package', order.packageName],
         ['Player UID / Target', `${order.playerUid}${order.serverId && order.serverId !== 'N/A' ? ` (${order.serverId})` : ''}`],
-        ...(order.playerIgn ? [['Player Nickname (IGN)', order.playerIgn] as [string, string]] : []),
+        ...(order.playerName || order.playerIgn ? [['In-Game Name', order.playerName || order.playerIgn || ''] as [string, string]] : []),
         ['Customer', order.customerName || order.customerEmail || 'Valued Gamer'],
         ['Payment Method', `${order.paymentMethodName} (${order.paymentStatus.toUpperCase()})`],
         ['Transaction ID', order.trxId || 'N/A'],
@@ -361,11 +361,11 @@ export function OrderReceiptModal({order, brandName, onClose}: Props) {
                 {order.serverId && order.serverId !== 'N/A' ? ` (${order.serverId})` : ''}
               </span>
             </div>
-            {order.playerIgn && (
+            {(order.playerName || order.playerIgn) && (
               <div className="py-2 flex justify-between gap-3">
-                <span className="text-slate-500 dark:text-slate-400">Verified Nickname</span>
+                <span className="text-slate-500 dark:text-slate-400">In-Game Name</span>
                 <span className="font-bold text-emerald-600 dark:text-emerald-400 text-right">
-                  {order.playerIgn}
+                  {order.playerName || order.playerIgn}
                 </span>
               </div>
             )}

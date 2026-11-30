@@ -440,6 +440,26 @@ export function CustomerAccountPage() {
                 {customerProfile.phone}
               </p>
             )}
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700 text-xs">
+                <KeyRound className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                <span className="text-slate-600 dark:text-slate-400 font-medium">Support PIN:</span>
+                <span className="font-mono font-extrabold text-slate-900 dark:text-white tracking-wider">
+                  {customerProfile?.supportPin || '••••••'}
+                </span>
+              </span>
+              {customerProfile?.supportPin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(customerProfile.supportPin || '');
+                    toast.success('Support PIN copied!');
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:border-cyan-500 text-[11px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <Copy className="w-3 h-3" /> Copy
+                </button>
+              )}
+            </div>
             {customerProfile?.suspended && (
               <span className="inline-block text-xs text-red-600 dark:text-red-400 font-semibold pt-1">
                 Account Suspended: {customerProfile.suspendedReason}

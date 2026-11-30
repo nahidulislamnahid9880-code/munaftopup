@@ -229,8 +229,66 @@ export async function lookupPlayerIgn(
     }
   }
 
-  // 2. Built-in Safe Free Fire Nickname Lookup (Garena Shop2Game public check)
+  // 2. Built-in Safe Free Fire Nickname Lookup (OnlineProject + Garena fallback)
   if (game === 'freefire') {
+    try {
+      const opRes = await fetch(
+        `http://web.onlineproject.shop/idname.php?uid=${encodeURIComponent(uid)}`,
+        {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json, text/plain;q=0.9, */*;q=0.8',
+            'Accept-Charset': 'utf-8',
+            'User-Agent': 'MunaftopupUIDChecker/1.0',
+          },
+          signal: AbortSignal.timeout(6000),
+        },
+      );
+      if (opRes.ok) {
+        const rawText = await opRes.text();
+        const parsed = JSON.parse(rawText.replace(/^\uFEFF/, '').trim()) as {
+          status?: unknown;
+          uid?: unknown;
+          username?: unknown;
+        };
+        const ign = typeof parsed?.username === 'string' ? parsed.username : '';
+        if (parsed && parsed.status !== false && ign.trim().length > 0) {
+          const result: PlayerLookupResult = {
+            ok: true,
+            validFormat: true,
+            verified: true,
+            uid: String(parsed.uid || uid),
+            serverId,
+            ign: ign.slice(0, 80),
+            region: '',
+            source: 'live_api',
+            message: `Verified Free Fire IGN: ${ign}`,
+          };
+          playerIgnCache.set(cacheKey, {result, expiresAt: Date.now() + PLAYER_CACHE_TTL_MS});
+          if (deps.adminDb) {
+            void deps.adminDb
+              .collection('playerUidCache')
+              .doc(`${game}_${uid}`)
+              .set(
+                {
+                  uid: result.uid,
+                  game,
+                  serverId,
+                  ign: result.ign,
+                  region: '',
+                  updatedAt: FieldValue.serverTimestamp(),
+                },
+                {merge: true},
+              )
+              .catch(() => null);
+          }
+          return result;
+        }
+      }
+    } catch {
+      // fall through to shop2game / Firestore cache fallback
+    }
+
     try {
       const ffRes = await fetch('https://shop2game.com/api/auth/player_id_login', {
         method: 'POST',
